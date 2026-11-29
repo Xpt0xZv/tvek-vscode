@@ -71,6 +71,7 @@ interface FetchBinaryModule {
     sha256?: string;
     source: string;
   }>;
+  sanitizeLogText(value: unknown): string;
 }
 
 async function loadFetchModule(): Promise<FetchBinaryModule> {
@@ -945,21 +946,45 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       assert.equal(stagedRelease.sha256, releaseSha);
       assert.deepEqual(fs.readFileSync(stagedRelease.destPath), releaseBinary);
 
-      // 6. CLI entrypoint strips \r and \n from error messages and staged output (js/log-injection)
+      // 6. sanitizeLogText & CLI entrypoint strip CR/LF, ANSI/C0/C1 control codes, and U+2028/U+2029
+      // while preserving valid astral UTF-16 surrogate pairs and adjacent printable boundaries.
+      assert.equal(mod.sanitizeLogText('plain-ascii-0.1.4'), 'plain-ascii-0.1.4');
+      assert.equal(
+        mod.sanitizeLogText('err\r\n\x1b[31mSPOOF\x1b[0m\x00\x07\x7f\x9b2J\u2028L2\u2029L3'),
+        'err  [31mSPOOF[0m2JL2L3',
+      );
+      assert.equal(mod.sanitizeLogText('\x1b\u2028\u2029\x9b'), '');
+      assert.equal(
+        mod.sanitizeLogText('C:\\Users\\🚀_dev\\👩‍🔬_dir\\𠮷\x1b[2K\u2028\x85\\bin'),
+        'C:\\Users\\🚀_dev\\👩‍🔬_dir\\𠮷[2K\\bin',
+      );
+      assert.equal(
+        mod.sanitizeLogText('\x1f ~\x7f\x80\x9f\u00a0\u2027\u2028\u2029\u202a'),
+        ' ~\u00a0\u2027\u202a',
+      );
+      assert.equal(mod.sanitizeLogText(undefined), 'undefined');
+      assert.equal(mod.sanitizeLogText(404), '404');
+
       const crlfTargetRun = spawnSync(
         process.execPath,
-        [scriptPath, '--target=win32-x64\r\n[fetch-binary] Staged forged-entry'],
+        [
+          scriptPath,
+          '--target=win32-x64\r\n\x1b[31m[fetch-binary] Staged forged-entry\u2028NEXT\u2029PARA',
+        ],
         { encoding: 'utf8', env: { ...process.env, TVEK_LOCAL_BIN: '' } },
       );
       assert.equal(crlfTargetRun.status, 1);
-      const targetErrLines = crlfTargetRun.stderr.trimEnd().split(/\r?\n/);
+      const targetErrLines = crlfTargetRun.stderr.trimEnd().split(/\r?\n|\u2028|\u2029/);
       assert.equal(
         targetErrLines.length,
         1,
-        'CRLF injection in --target must be collapsed onto a single stderr line',
+        'CRLF and Unicode line separators in --target must be collapsed onto a single stderr line',
       );
       assert.match(targetErrLines[0] ?? '', /^\[fetch-binary\] ERROR: Unsupported target/);
-      assert.ok((targetErrLines[0] ?? '').includes('Staged forged-entry'));
+      assert.ok((targetErrLines[0] ?? '').includes('[31m[fetch-binary] Staged forged-entry'));
+      assert.equal((targetErrLines[0] ?? '').includes('\x1b'), false);
+      assert.equal((targetErrLines[0] ?? '').includes('\u2028'), false);
+      assert.equal((targetErrLines[0] ?? '').includes('\u2029'), false);
 
       const crlfArgRun = spawnSync(
         process.execPath,
@@ -969,16 +994,17 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       assert.equal(crlfArgRun.status, 1);
       assert.equal(crlfArgRun.stderr.trimEnd().split(/\r?\n/).length, 1);
 
-      const cliOutDir = path.join(tmpRoot, 'cli-out');
+      const cliOutDir = path.join(tmpRoot, 'cli-out-🚀');
       const cliOkRun = spawnSync(
         process.execPath,
         [scriptPath, '--target=win32-x64', `--out-dir=${cliOutDir}`],
         { encoding: 'utf8', env: { ...process.env, TVEK_LOCAL_BIN: localBinPath } },
       );
       assert.equal(cliOkRun.status, 0);
-      const stdoutLines = cliOkRun.stdout.trimEnd().split(/\r?\n/);
+      const stdoutLines = cliOkRun.stdout.trimEnd().split(/\r?\n|\u2028|\u2029/);
       assert.equal(stdoutLines.length, 1);
       assert.match(stdoutLines[0] ?? '', /^Staged tvek \(local, target=win32-x64, source=local\) -> /);
+      assert.ok((stdoutLines[0] ?? '').includes('cli-out-🚀'));
       assert.deepEqual(fs.readFileSync(path.join(cliOutDir, 'tvek.exe')), expectedLocal);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
