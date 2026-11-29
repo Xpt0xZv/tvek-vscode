@@ -28,7 +28,7 @@ Please include:
 
 ## Security Architecture & Invariants
 
-`tvek-vscode` enforces defense-in-depth boundaries across untrusted workspaces, child process execution, LSP responses, and binary packaging (see [ADR-0001](docs/adr/0001-tvek-vscode-architecture-and-trust-model.md)):
+`tvek-vscode` enforces defense-in-depth boundaries across untrusted workspaces, child process execution, LSP responses, and binary packaging:
 
 - **VS Code Workspace Trust (`untrustedWorkspaces: "limited"`)**:
   - In untrusted workspaces, workspace-scoped `.vscode/settings.json` and `.code-workspace` values are ignored unconditionally; only user-level (`globalValue`) or default settings are read.

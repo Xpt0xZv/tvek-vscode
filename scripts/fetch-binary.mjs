@@ -890,6 +890,38 @@ function parseCliArgs(argv) {
   };
 }
 
+export function sanitizeLogText(value) {
+  const crlfFree = String(value).replace(/\r/g, ' ').replace(/\n/g, ' ');
+  let cleanStart = 0;
+  let parts = null;
+
+  for (let i = 0; i < crlfFree.length; i++) {
+    const code = crlfFree.charCodeAt(i);
+    if (
+      code < 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
+      if (parts === null) {
+        parts = [];
+      }
+      if (i > cleanStart) {
+        parts.push(crlfFree.slice(cleanStart, i));
+      }
+      cleanStart = i + 1;
+    }
+  }
+
+  if (parts === null) {
+    return crlfFree;
+  }
+  if (cleanStart < crlfFree.length) {
+    parts.push(crlfFree.slice(cleanStart));
+  }
+  return parts.join('');
+}
+
 const isMainModule =
   typeof process.argv[1] === 'string' &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
@@ -898,15 +930,15 @@ if (isMainModule) {
   try {
     const cliOptions = parseCliArgs(process.argv.slice(2));
     const result = await fetchOrStageBinary(cliOptions);
-    const safeVersion = String(result.version).replace(/[\r\n]/g, ' ');
-    const safeTarget = String(result.target).replace(/[\r\n]/g, ' ');
-    const safeSource = String(result.source).replace(/[\r\n]/g, ' ');
-    const safeDestPath = String(result.destPath).replace(/[\r\n]/g, ' ');
+    const safeVersion = sanitizeLogText(result.version);
+    const safeTarget = sanitizeLogText(result.target);
+    const safeSource = sanitizeLogText(result.source);
+    const safeDestPath = sanitizeLogText(result.destPath);
     console.log(
       `Staged tvek (${safeVersion}, target=${safeTarget}, source=${safeSource}) -> ${safeDestPath}`,
     );
   } catch (err) {
-    const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, ' ');
+    const message = sanitizeLogText(err instanceof Error ? err.message : String(err));
     console.error(`[fetch-binary] ERROR: ${message}`);
     process.exitCode = 1;
   }

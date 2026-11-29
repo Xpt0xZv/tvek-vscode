@@ -9,7 +9,7 @@ Thank you for contributing to `tvek-vscode`! This guide covers local setup, arch
 
 ## Architecture Overview
 
-As documented in [ADR-0001](docs/adr/0001-tvek-vscode-architecture-and-trust-model.md), `src/` is partitioned across a strict boundary enforced by ESLint (`no-restricted-imports`):
+`src/` is partitioned across a strict boundary enforced by ESLint (`no-restricted-imports`):
 
 1. **Pure-Node Core (`src/types.ts`, `src/config.ts`, `src/mutex.ts`, `src/binary.ts`)**:
    - **Zero** imports of `vscode` or `vscode-languageclient`.
@@ -75,7 +75,7 @@ npm run package:vsix -- --target win32-x64
 - **Branching**: Work on a dedicated topic branch (`feat/*`, `fix/*`, `perf/*`, `sec/*`, `ci/*`, `docs/*`, `chore/*`) targeting `main`.
 - **Conventional Commits**: Format commit titles as `<type>(<scope>): <summary>` (for example, `fix(binary): strip trailing dots on win32 path segments` or `feat(client): add crash backpressure window`).
 - **Verification**: Ensure `npm run check`, `npm run build`, and `npm test` pass with zero errors or warnings, and add unit/E2E regression tests for any bug fix or security boundary change.
-- **Dependencies**: Keep `vscode-languageclient` as the sole runtime dependency unless a strong architectural justification is documented in an ADR.
+- **Dependencies**: Keep `vscode-languageclient` as the sole runtime dependency unless a strong architectural justification is established in the pull request.
 
 ## License
 

@@ -28,7 +28,7 @@ export default tseslint.config(
           paths: [
             {
               name: 'vscode',
-              message: 'Pure core modules must not import vscode directly (ADR-0001).',
+              message: 'Pure core modules must not import vscode directly.',
             },
             {
               name: 'vscode-languageclient',

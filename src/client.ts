@@ -179,7 +179,7 @@ export class TvekClientManager {
 
     let appliedAny = false;
     for (const item of actions) {
-      // Strictly apply WorkspaceEdits only; never invoke server-supplied Commands (ADR-0001 §3.2).
+      // Strictly apply WorkspaceEdits only; never invoke server-supplied Commands.
       if (CodeAction.is(item) && item.edit !== undefined) {
         const workspaceEdit =
           await client.protocol2CodeConverter.asWorkspaceEdit(item.edit);
