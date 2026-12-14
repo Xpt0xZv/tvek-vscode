@@ -378,4 +378,42 @@ suite('tvek-vscode E2E Extension Host Suite', () => {
     assert.ok(recoveredSnap.binary !== null);
     assert.ok(recoveredSnap.restartGeneration > initialGen);
   });
+
+  test('6. provideCodeActions middleware strips server commands and drops edit-less actions (languageclient v12)', async () => {
+    const repoRoot =
+      process.env.TVEK_E2E_REPO_ROOT ?? path.resolve(__dirname, '..', '..', '..');
+    const mockPath = path.join(repoRoot, 'test', 'fixtures', 'mock-tvek-lsp.mjs');
+    const cfg = vscode.workspace.getConfiguration('tvek');
+    await cfg.update('path', mockPath, vscode.ConfigurationTarget.Global);
+    await vscode.commands.executeCommand('tvek.restartServer');
+    const snap = await api.waitForIdle();
+    assert.equal(snap.state, 'running', snap.lastError ?? 'mock server not running');
+
+    const fileUri = vscode.Uri.file(path.join(workspaceDir, 'sanitizer-probe.json'));
+    fs.writeFileSync(fileUri.fsPath, '{"__tvek_sanitizer_probe__": true}\n', 'utf8');
+    createdFiles.push(fileUri);
+    const doc = await vscode.workspace.openTextDocument(fileUri);
+    await vscode.window.showTextDocument(doc);
+
+    const range = new vscode.Range(
+      new vscode.Position(0, 0),
+      doc.lineAt(doc.lineCount - 1).range.end,
+    );
+    const results =
+      (await vscode.commands.executeCommand<(vscode.CodeAction | vscode.Command)[]>(
+        'vscode.executeCodeActionProvider',
+        fileUri,
+        range,
+      )) ?? [];
+    const probes = results.filter((a) => a.title.startsWith('tvek-probe:'));
+
+    assert.deepEqual(
+      probes.map((a) => a.title),
+      ['tvek-probe: edit+command'],
+      `Only the edit-bearing action may survive, got: ${JSON.stringify(probes.map((a) => a.title))}`,
+    );
+    const kept = probes[0] as vscode.CodeAction;
+    assert.equal(kept.command, undefined, 'server-supplied command must be stripped');
+    assert.ok(kept.edit !== undefined, 'WorkspaceEdit must be preserved');
+  });
 });
