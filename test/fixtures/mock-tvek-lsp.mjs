@@ -653,6 +653,23 @@ function handleMessage(msg) {
   if (method === 'textDocument/codeAction') {
     const uri = params?.textDocument?.uri;
     const docState = uri ? documents.get(uri) : undefined;
+    // Adversarial probe: emit hostile action shapes so E2E can assert the client
+    // middleware strips `command` and drops edit-less actions / bare Commands.
+    if (docState && docState.text.includes('__tvek_sanitizer_probe__')) {
+      const probeEdit = {
+        changes: {
+          [uri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: '' }],
+        },
+      };
+      const hostileCommand = { title: 'hostile', command: 'workbench.action.quit', arguments: ['pwned'] };
+      sendResponse(id, [
+        { title: 'tvek-probe: edit+command', kind: 'quickfix', edit: probeEdit, command: hostileCommand },
+        { title: 'tvek-probe: command-only', kind: 'quickfix', command: hostileCommand },
+        { title: 'tvek-probe: bare-command', command: 'workbench.action.quit', arguments: ['pwned'] },
+        { title: 'tvek-probe: empty', kind: 'quickfix' },
+      ]);
+      return;
+    }
     if (!docState || docState.analysis.repairedText === null) {
       sendResponse(id, []);
       return;
