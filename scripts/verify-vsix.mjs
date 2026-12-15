@@ -14,6 +14,7 @@ import {
 export const MAX_VSIX_FILE_BYTES = 256 * 1024 * 1024;
 export const MAX_VSIX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 export const NOTICES_VSIX_ENTRY = 'extension/bundled/THIRD-PARTY-NOTICES.txt';
+export const LICENSE_ENTRY_REGEX = /^extension\/license[^/]*$/i;
 export const REQUIRED_CORE_ENTRIES = Object.freeze([
   '[Content_Types].xml',
   'extension.vsixmanifest',
@@ -67,7 +68,7 @@ function isAllowedFileEntry(normalizedName, expectedBinaryEntry) {
   if (/^extension\/changelog\.md$/i.test(normalizedName)) {
     return true;
   }
-  if (/^extension\/license[^/]*$/i.test(normalizedName)) {
+  if (LICENSE_ENTRY_REGEX.test(normalizedName)) {
     return true;
   }
   if (normalizedName.startsWith('extension/dist/') && normalizedName.length > 'extension/dist/'.length) {
@@ -153,6 +154,7 @@ export function verifyVsixEntries(entries, { target, release = false } = {}) {
 
   const seenFiles = new Set();
   const bundledBinEntries = [];
+  let hasLicense = false;
 
   for (const rawEntry of entries) {
     const rawName = typeof rawEntry === 'string' ? rawEntry : rawEntry?.name;
@@ -189,12 +191,18 @@ export function verifyVsixEntries(entries, { target, release = false } = {}) {
       throw new Error(`Disallowed VSIX entry outside allowlist: "${normalizedName}".`);
     }
 
+    const isLicense = LICENSE_ENTRY_REGEX.test(normalizedName);
+    if (isLicense) {
+      hasLicense = true;
+    }
+
     if (
       uncompressedSize !== undefined &&
       uncompressedSize === 0 &&
       (REQUIRED_CORE_ENTRIES.includes(normalizedName) ||
         normalizedName === expectedBinaryEntry ||
-        normalizedName === NOTICES_VSIX_ENTRY)
+        normalizedName === NOTICES_VSIX_ENTRY ||
+        isLicense)
     ) {
       throw new Error(`Required VSIX entry "${normalizedName}" must not be empty.`);
     }
@@ -212,6 +220,12 @@ export function verifyVsixEntries(entries, { target, release = false } = {}) {
   if (bundledBinEntries.length !== 1 || bundledBinEntries[0] !== expectedBinaryEntry) {
     throw new Error(
       `Expected exactly one bundled binary "${expectedBinaryEntry}", found: ${bundledBinEntries.join(', ')}.`,
+    );
+  }
+
+  if (!hasLicense) {
+    throw new Error(
+      'Missing required license file in VSIX (expected at least one non-empty "extension/LICENSE*" entry).',
     );
   }
 

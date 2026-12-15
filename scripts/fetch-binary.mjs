@@ -154,13 +154,12 @@ export function resolveTarget(
   isAlpine = detectAlpineLinux(),
 ) {
   if (explicitTarget) {
-    const entry = TARGETS[explicitTarget];
-    if (!entry) {
+    if (typeof explicitTarget !== 'string' || !Object.hasOwn(TARGETS, explicitTarget)) {
       throw new Error(
         `Unsupported target "${explicitTarget}". Supported targets: ${Object.keys(TARGETS).join(', ')}`,
       );
     }
-    return entry;
+    return TARGETS[explicitTarget];
   }
 
   let inferredKey;
@@ -170,13 +169,12 @@ export function resolveTarget(
     inferredKey = `${platform}-${arch}`;
   }
 
-  const entry = TARGETS[inferredKey];
-  if (!entry) {
+  if (!Object.hasOwn(TARGETS, inferredKey)) {
     throw new Error(
       `Unsupported host platform/arch "${inferredKey}". Supported targets: ${Object.keys(TARGETS).join(', ')}`,
     );
   }
-  return entry;
+  return TARGETS[inferredKey];
 }
 
 export function validateArchiveEntryPath(entryPath) {
@@ -639,6 +637,11 @@ export function parseZipEntryMetadata(
   const unixModeType = (externalAttrs >>> 16) & 0o170000;
   if (unixModeType === 0o120000) {
     throw new Error(`Unsafe ${archiveLabel} entry: symbolic links are forbidden.`);
+  }
+  if (unixModeType !== 0 && unixModeType !== 0o100000 && unixModeType !== 0o040000) {
+    throw new Error(
+      `Unsafe ${archiveLabel} entry: unsupported Unix file type 0o${unixModeType.toString(8)}.`,
+    );
   }
 
   const rawNameBytes = zipBuffer.subarray(cursor + 46, cursor + 46 + fileNameLen);

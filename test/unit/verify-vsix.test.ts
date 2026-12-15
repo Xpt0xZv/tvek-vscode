@@ -269,6 +269,59 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       /Missing required target binary/,
     );
 
+    // Missing license file altogether fails in both default and --release modes
+    const noLicense = baseWin.filter((e) => !/^extension\/license/i.test(e));
+    assert.throws(
+      () => mod.verifyVsixEntries(noLicense, { target: 'win32-x64', release: false }),
+      /Missing required license file/,
+    );
+    assert.throws(
+      () => mod.verifyVsixEntries(noLicense, { target: 'win32-x64', release: true }),
+      /Missing required license file/,
+    );
+
+    // Empty license entry fails in both default and --release modes
+    const emptyLicenseEntries = baseWin.map((e) =>
+      e === 'extension/LICENSE'
+        ? { name: e, uncompressedSize: 0 }
+        : { name: e, uncompressedSize: 16 },
+    );
+    assert.throws(
+      () => mod.verifyVsixEntries(emptyLicenseEntries, { target: 'win32-x64', release: false }),
+      /Required VSIX entry "extension\/LICENSE" must not be empty/,
+    );
+    assert.throws(
+      () => mod.verifyVsixEntries(emptyLicenseEntries, { target: 'win32-x64', release: true }),
+      /Required VSIX entry "extension\/LICENSE" must not be empty/,
+    );
+
+    // Non-empty suffixed/lowercase license satisfies requirement
+    const mitOnly = baseWin.filter((e) => e !== 'extension/LICENSE' && e !== 'extension/LICENSE-APACHE');
+    assert.equal(mod.verifyVsixEntries(mitOnly, { target: 'win32-x64', release: false }).target, 'win32-x64');
+
+    // Empty extension/LICENSE alongside non-empty extension/LICENSE-MIT is STILL rejected
+    const emptyPlusNonEmpty = baseWin.map((e) =>
+      e === 'extension/LICENSE' ? { name: e, uncompressedSize: 0 } : { name: e, uncompressedSize: 16 },
+    );
+    assert.throws(
+      () => mod.verifyVsixEntries(emptyPlusNonEmpty, { target: 'win32-x64', release: false }),
+      /Required VSIX entry "extension\/LICENSE" must not be empty/,
+    );
+
+    // Directory named extension/LICENSE/ is rejected outside directory allowlist
+    assert.throws(
+      () => mod.verifyVsixEntries([...baseWin, 'extension/LICENSE/'], { target: 'win32-x64', release: false }),
+      /Disallowed VSIX directory entry outside allowlist/,
+    );
+
+    // Prototype keys rejected by verifyVsixEntries & CLI --target
+    for (const protoTarget of ['constructor', 'toString']) {
+      assert.throws(
+        () => mod.verifyVsixEntries(baseWin, { target: protoTarget, release: false }),
+        /Unsupported target/,
+      );
+    }
+
     // Missing required core files
     for (const req of [
       '[Content_Types].xml',
@@ -410,6 +463,15 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       assert.throws(() => mod.parseCliArgs(['--vsix=', '--target=linux-x64']), /Missing required VSIX path/);
       assert.throws(() => mod.parseCliArgs(['a.vsix', '--target=linux-x64', '--unknown']), /Unknown CLI argument/);
       assert.throws(() => mod.parseCliArgs(['a.vsix', 'b.vsix', '--target=linux-x64']), /Unexpected extra positional/);
+      for (const protoTarget of ['constructor', 'toString']) {
+        const cliProto = spawnSync(
+          process.execPath,
+          [scriptPath, '--vsix', releaseVsixPath, '--target', protoTarget],
+          { encoding: 'utf8' },
+        );
+        assert.equal(cliProto.status, 1);
+        assert.match(cliProto.stderr, /Unsupported target/);
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -461,6 +523,7 @@ describe('verify-vsix strict allowlist & zip parser', () => {
         { name: '[Content_Types].xml', data: Buffer.from('<Types/>', 'utf8') },
         { name: 'extension.vsixmanifest', data: Buffer.from('<PackageManifest/>', 'utf8') },
         { name: 'extension/package.json', data: Buffer.from('{"name":"tvek-vscode"}', 'utf8') },
+        { name: 'extension/LICENSE', data: Buffer.from('MIT OR Apache-2.0', 'utf8') },
         { name: 'extension/dist/extension.js', data: Buffer.from('console.log(1);', 'utf8') },
         { name: 'extension/bundled/bin/tvek', data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8') },
         { name: 'extension/bundled/THIRD-PARTY-NOTICES.txt', data: Buffer.from('Notices', 'utf8') },
@@ -471,7 +534,48 @@ describe('verify-vsix strict allowlist & zip parser', () => {
         computeCrc32,
         validEntries.map((e) => ({ ...e, compressionMethod: 0 as const })),
       );
-      assert.equal(mod.verifyVsixBuffer(storedZip, { target: 'linux-x64', release: true }).entryCount, 6);
+      assert.equal(mod.verifyVsixBuffer(storedZip, { target: 'linux-x64', release: true }).entryCount, 7);
+
+      // Missing and empty extension/LICENSE rejected in real ZIP buffers (both release=false and release=true)
+      const missingLicenseZip = buildTestZip(
+        computeCrc32,
+        validEntries.filter((e) => e.name !== 'extension/LICENSE'),
+      );
+      assert.throws(
+        () => mod.verifyVsixBuffer(missingLicenseZip, { target: 'linux-x64', release: false }),
+        /Missing required license file/,
+      );
+      assert.throws(
+        () => mod.verifyVsixBuffer(missingLicenseZip, { target: 'linux-x64', release: true }),
+        /Missing required license file/,
+      );
+
+      const emptyLicenseZip = buildTestZip(
+        computeCrc32,
+        validEntries.map((e) => (e.name === 'extension/LICENSE' ? { ...e, data: Buffer.alloc(0) } : e)),
+      );
+      assert.throws(
+        () => mod.verifyVsixBuffer(emptyLicenseZip, { target: 'linux-x64', release: false }),
+        /Required VSIX entry "extension\/LICENSE" must not be empty/,
+      );
+      assert.throws(
+        () => mod.verifyVsixBuffer(emptyLicenseZip, { target: 'linux-x64', release: true }),
+        /Required VSIX entry "extension\/LICENSE" must not be empty/,
+      );
+
+      // Non-regular Unix special modes (FIFO, char, block, socket) rejected in VSIX ZIP
+      for (const specialMode of [0o010644, 0o020644, 0o060644, 0o140644]) {
+        const specialVsixZip = buildTestZip(
+          computeCrc32,
+          validEntries.map((e) =>
+            e.name === 'extension/LICENSE' ? { ...e, unixMode: specialMode } : e,
+          ),
+        );
+        assert.throws(
+          () => mod.verifyVsixBuffer(specialVsixZip, { target: 'linux-x64', release: true }),
+          /unsupported Unix file type/,
+        );
+      }
 
       // Traversal / unsafe paths in real ZIP
       for (const badPath of [
@@ -593,6 +697,7 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       { name: '[Content_Types].xml', data: Buffer.from('<Types/>', 'utf8') },
       { name: 'extension.vsixmanifest', data: Buffer.from('<PackageManifest/>', 'utf8') },
       { name: 'extension/package.json', data: Buffer.from('{"name":"tvek-vscode"}', 'utf8') },
+      { name: 'extension/LICENSE', data: Buffer.from('MIT OR Apache-2.0', 'utf8') },
       { name: 'extension/dist/extension.js', data: Buffer.from('console.log(1);', 'utf8') },
       { name: 'extension/bundled/bin/tvek', data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8') },
       { name: 'extension/bundled/THIRD-PARTY-NOTICES.txt', data: Buffer.from('Notices', 'utf8') },
@@ -622,6 +727,7 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       { name: '[Content_Types].xml', data: Buffer.from('<Types/>', 'utf8') },
       { name: 'extension.vsixmanifest', data: Buffer.from('<PackageManifest/>', 'utf8') },
       { name: 'extension/package.json', data: Buffer.from('{"name":"tvek-vscode"}', 'utf8') },
+      { name: 'extension/LICENSE', data: Buffer.from('MIT OR Apache-2.0', 'utf8') },
       { name: 'extension/dist/extension.js', data: Buffer.from('console.log(1);', 'utf8') },
       { name: 'extension/bundled/bin/tvek', data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8') },
       { name: 'extension/bundled/THIRD-PARTY-NOTICES.txt', data: Buffer.from('Notices', 'utf8') },
@@ -676,6 +782,7 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       { name: '[Content_Types].xml', data: Buffer.from('<Types/>', 'utf8') },
       { name: 'extension.vsixmanifest', data: Buffer.from('<PackageManifest/>', 'utf8') },
       { name: 'extension/package.json', data: Buffer.from('{"name":"tvek-vscode"}', 'utf8') },
+      { name: 'extension/LICENSE', data: Buffer.from('MIT OR Apache-2.0', 'utf8') },
       { name: 'extension/dist/extension.js', data: Buffer.from('console.log(1);', 'utf8') },
       { name: 'extension/bundled/bin/tvek', data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8') },
       { name: 'extension/bundled/THIRD-PARTY-NOTICES.txt', data: Buffer.from('Notices', 'utf8') },
@@ -687,7 +794,7 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       { name: 'extension/dist/', data: Buffer.alloc(0), unixMode: 0o040755, compressionMethod: 0 },
       ...validEntries,
     ]);
-    assert.equal(mod.verifyVsixBuffer(validWithDir, { target: 'linux-x64', release: true }).entryCount, 6);
+    assert.equal(mod.verifyVsixBuffer(validWithDir, { target: 'linux-x64', release: true }).entryCount, 7);
 
     // Directory entry with trailing '/' and non-zero CD payload rejected
     const nonZeroDirCdZip = buildTestZip(computeCrc32, [
