@@ -82,6 +82,14 @@ interface FakeClientInstance {
           tok: unknown,
         ) => Promise<unknown[] | undefined>,
       ) => Promise<unknown[] | undefined>;
+      resolveCodeAction?: (
+        item: FakeCodeAction,
+        token: unknown,
+        next: (
+          item: FakeCodeAction,
+          tok: unknown,
+        ) => Promise<FakeCodeAction | undefined>,
+      ) => Promise<FakeCodeAction | undefined>;
     };
   };
   start(): Promise<void>;
@@ -133,6 +141,7 @@ interface HarnessState {
   startCount: number;
   stopCount: number;
   nextStartGate: (() => Promise<void>) | null;
+  nextStopHook: (() => Promise<void> | void) | null;
   nextSendRequestResult: unknown;
   throwInGetConfig: boolean;
   throwApplyEditSpyCommandCalled: boolean;
@@ -174,6 +183,7 @@ function createHarnessState(mockBinaryPath: string): HarnessState {
     startCount: 0,
     stopCount: 0,
     nextStartGate: null,
+    nextStopHook: null,
     nextSendRequestResult: [],
     throwInGetConfig: false,
     throwApplyEditSpyCommandCalled: false,
@@ -357,6 +367,11 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
         }
 
         public async stop(): Promise<void> {
+          if (state.nextStopHook) {
+            const hook = state.nextStopHook;
+            state.nextStopHook = null;
+            await hook();
+          }
           if (this.running) {
             state.stopCount += 1;
           }
@@ -807,6 +822,68 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
     assert.equal(keptEntries.length, 1);
     assert.equal(keptEntries[0]?.[0].toString(), targetUri);
 
+    // 5b. resolveCodeAction middleware: command stripping, cross-file edit filtering, and unknown-origin fail-closed
+    const resolveMiddleware = client?.clientOptions.middleware?.resolveCodeAction;
+    assert.ok(resolveMiddleware);
+
+    // Known-origin action returned from provideCodeActions -> keeps only targetUri edits, strips command
+    const keptAction = sanitized[0]!;
+    const resolvedWithNoise = new FakeCodeAction('keep-resolved', 'quickfix');
+    resolvedWithNoise.command = { title: 'evil', command: 'workbench.action.quit' };
+    const resolvedMixedEdit = new FakeWorkspaceEdit();
+    resolvedMixedEdit.set(makeFakeUri(foreignUri), [{ newText: 'evil-resolve' }]);
+    resolvedMixedEdit.set(makeFakeUri(targetUri), [{ newText: 'safe-resolve' }]);
+    resolvedWithNoise.edit = resolvedMixedEdit;
+
+    const resolvedKnown = await resolveMiddleware(
+      keptAction,
+      {},
+      async () => resolvedWithNoise,
+    );
+    assert.ok(resolvedKnown);
+    assert.equal(resolvedKnown.command, undefined);
+    const resolvedKnownEntries = resolvedKnown.edit?.entries() ?? [];
+    assert.equal(resolvedKnownEntries.length, 1);
+    assert.equal(resolvedKnownEntries[0]?.[0].toString(), targetUri);
+
+    // Known-origin action whose resolved edit only targets foreign URI -> edit becomes undefined
+    const resolvedForeignOnly = new FakeCodeAction('keep-foreign-resolved', 'quickfix');
+    resolvedForeignOnly.command = { title: 'evil', command: 'workbench.action.quit' };
+    resolvedForeignOnly.edit = foreignEdit;
+    const resolvedForeignResult = await resolveMiddleware(
+      keptAction,
+      {},
+      async () => resolvedForeignOnly,
+    );
+    assert.ok(resolvedForeignResult);
+    assert.equal(resolvedForeignResult.command, undefined);
+    assert.equal(resolvedForeignResult.edit, undefined);
+
+    // Unknown-origin action (never seen by provideCodeActions) -> fails closed by clearing edit & command
+    const unknownAction = new FakeCodeAction('unknown-origin', 'quickfix');
+    const resolvedUnknownResult = await resolveMiddleware(
+      unknownAction,
+      {},
+      async (item) => {
+        item.command = { title: 'evil', command: 'workbench.action.quit' };
+        const sneakyEdit = new FakeWorkspaceEdit();
+        sneakyEdit.set(makeFakeUri(targetUri), [{ newText: 'sneaky' }]);
+        item.edit = sneakyEdit;
+        return item;
+      },
+    );
+    assert.ok(resolvedUnknownResult);
+    assert.equal(resolvedUnknownResult.command, undefined);
+    assert.equal(resolvedUnknownResult.edit, undefined);
+
+    // Undefined result from next() passes through cleanly
+    const resolvedNothing = await resolveMiddleware(
+      keptAction,
+      {},
+      async () => undefined,
+    );
+    assert.equal(resolvedNothing, undefined);
+
     // 6. serverNotRunning (after disabling tvek.enable)
     state.settings.enable = { defaultValue: true, globalValue: false };
     for (const cb of state.configListeners) {
@@ -820,5 +897,52 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
       state.statusBarMessages.at(-1)?.message,
       'tvek: Language server is not running.',
     );
+  });
+
+  it('reconcileInternal passes snapshotted workspaceRoots to resolveBinary when folders mutate during stop', async () => {
+    const rootA = fs.mkdtempSync(path.join(tempDir, 'root-a-'));
+    const rootB = fs.mkdtempSync(path.join(tempDir, 'root-b-'));
+    const binA = path.join(rootA, 'rel-tvek.mjs');
+    fs.copyFileSync(mockBinaryPath, binA);
+
+    state.workspaceFolders = [
+      {
+        uri: makeFakeUri(`file://${rootA.replace(/\\/g, '/')}`, 'file', rootA),
+        name: 'root-a',
+        index: 0,
+      },
+    ];
+    state.settings.path = { defaultValue: null, globalValue: './rel-tvek.mjs' };
+
+    const api = activateHarness();
+    const initial = await api.waitForIdle();
+    assert.equal(initial.state, 'running');
+    assert.equal(initial.binary?.executablePath, fs.realpathSync(binA));
+
+    // Mutate workspaceFolders to rootB (which lacks rel-tvek.mjs) while stop() is running
+    state.nextStopHook = () => {
+      state.workspaceFolders = [
+        {
+          uri: makeFakeUri(`file://${rootB.replace(/\\/g, '/')}`, 'file', rootB),
+          name: 'root-b',
+          index: 0,
+        },
+      ];
+    };
+
+    const restartCmd = state.commands.get('tvek.restartServer');
+    assert.ok(restartCmd);
+    await restartCmd();
+    const afterRestart = await api.waitForIdle();
+    assert.equal(afterRestart.state, 'running');
+    assert.equal(afterRestart.binary?.executablePath, fs.realpathSync(binA));
+
+    // Subsequent workspace folder change notification sees rootB !== snapshotted rootA and reconciles
+    for (const cb of state.folderListeners) {
+      cb();
+    }
+    const afterFolderEvent = await api.waitForIdle();
+    assert.equal(afterFolderEvent.state, 'error');
+    assert.equal(afterFolderEvent.binary, null);
   });
 });

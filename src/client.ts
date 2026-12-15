@@ -79,12 +79,14 @@ function getWorkspaceFolderPaths(): string[] {
 
 function filterVscodeWorkspaceEdit(
   edit: vscode.WorkspaceEdit,
-  targetUri: vscode.Uri,
+  targetUri: vscode.Uri | string,
 ): vscode.WorkspaceEdit | undefined {
+  const targetUriStr =
+    typeof targetUri === 'string' ? targetUri : targetUri.toString();
   const matchingEntries = filterTextEditEntries(
     edit.entries(),
     (uri) => uri.toString(),
-    targetUri.toString(),
+    targetUriStr,
   );
   if (matchingEntries.length === 0) {
     return undefined;
@@ -295,7 +297,7 @@ export class TvekClientManager {
           platform: process.platform,
           env: process.env,
           extensionPath: this.extensionPath,
-          workspaceFolders: getWorkspaceFolderPaths(),
+          workspaceFolders: workspaceRoots,
           isTrusted,
           execPath: process.execPath,
         },
@@ -334,6 +336,7 @@ export class TvekClientManager {
     };
 
     let hasStarted = false;
+    const codeActionOrigins = new WeakMap<vscode.CodeAction, string>();
     const clientOptions: LanguageClientOptions = {
       documentSelector: TVEK_LSP_DOCUMENT_SELECTOR,
       outputChannel: this.outputChannel,
@@ -349,21 +352,39 @@ export class TvekClientManager {
           if (!items) {
             return items;
           }
+          const originUri = document.uri.toString();
           const sanitized: vscode.CodeAction[] = [];
           for (const item of items) {
             if (item instanceof vscode.CodeAction) {
               item.command = undefined;
               const filteredEdit =
                 item.edit !== undefined
-                  ? filterVscodeWorkspaceEdit(item.edit, document.uri)
+                  ? filterVscodeWorkspaceEdit(item.edit, originUri)
                   : undefined;
               item.edit = filteredEdit;
               if (filteredEdit !== undefined) {
+                codeActionOrigins.set(item, originUri);
                 sanitized.push(item);
               }
             }
           }
           return sanitized;
+        },
+        resolveCodeAction: async (item, token, next) => {
+          const originUri = codeActionOrigins.get(item);
+          const resolved = await next(item, token);
+          if (!resolved) {
+            return resolved;
+          }
+          resolved.command = undefined;
+          if (resolved.edit !== undefined) {
+            const targetUri = originUri ?? codeActionOrigins.get(resolved);
+            resolved.edit =
+              targetUri !== undefined
+                ? filterVscodeWorkspaceEdit(resolved.edit, targetUri)
+                : undefined;
+          }
+          return resolved;
         },
       },
     };
