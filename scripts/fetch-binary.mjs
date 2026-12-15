@@ -1243,7 +1243,7 @@ function parseCliArgs(argv) {
 }
 
 export function sanitizeLogText(value) {
-  const crlfFree = String(value).replace(/\r/g, ' ').replace(/\n/g, ' ');
+  const crlfFree = String(value).replace(/[\r\n]/g, ' ');
   let cleanStart = 0;
   let parts = null;
 
@@ -1290,7 +1290,10 @@ if (isMainModule) {
       `Staged tvek (${safeVersion}, target=${safeTarget}, source=${safeSource}) -> ${safeDestPath}`,
     );
   } catch (err) {
-    const message = sanitizeLogText(err instanceof Error ? err.message : String(err));
+    const message = sanitizeLogText(err instanceof Error ? err.message : String(err)).replace(
+      /[\r\n]/g,
+      ' ',
+    );
     console.error(`[fetch-binary] ERROR: ${message}`);
     process.exitCode = 1;
   }
