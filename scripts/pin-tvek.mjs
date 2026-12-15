@@ -29,7 +29,8 @@ export function verifyAttestationsWithGh(
   archiveEntries,
   {
     spawnFn = spawnSync,
-    warnFn = (msg) => console.error(`[pin-tvek] WARNING: ${sanitizeLogText(msg)}`),
+    warnFn = (msg) =>
+      console.error(`[pin-tvek] WARNING: ${sanitizeLogText(msg).replace(/[\r\n]/g, ' ')}`),
   } = {},
 ) {
   const probe = spawnFn('gh', ['--version'], {
@@ -121,7 +122,8 @@ export async function generatePins({
   downloadFn = downloadHttpsBuffer,
   spawnFn = spawnSync,
   skipAttestation = false,
-  warnFn = (msg) => console.error(`[pin-tvek] WARNING: ${sanitizeLogText(msg)}`),
+  warnFn = (msg) =>
+    console.error(`[pin-tvek] WARNING: ${sanitizeLogText(msg).replace(/[\r\n]/g, ' ')}`),
 } = {}) {
   const resolvedVer = validateVersion(version);
   const baseUrl = `https://github.com/${UPSTREAM_REPO}/releases/download/v${resolvedVer}`;
@@ -220,7 +222,10 @@ if (isMainModule) {
     const snippet = await generatePins(cliOptions);
     console.log(JSON.stringify(snippet, null, 2));
   } catch (err) {
-    const message = sanitizeLogText(err instanceof Error ? err.message : String(err));
+    const message = sanitizeLogText(err instanceof Error ? err.message : String(err)).replace(
+      /[\r\n]/g,
+      ' ',
+    );
     console.error(`[pin-tvek] ERROR: ${message}`);
     process.exitCode = 1;
   }

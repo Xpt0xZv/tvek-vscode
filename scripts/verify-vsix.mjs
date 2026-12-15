@@ -362,7 +362,10 @@ if (isMainModule) {
       `Verified VSIX (${summary.entryCount} entries, target=${safeTarget}, release=${summary.release}, notices=${summary.hasNotices}) -> ${safePath}`,
     );
   } catch (err) {
-    const message = sanitizeLogText(err instanceof Error ? err.message : String(err));
+    const message = sanitizeLogText(err instanceof Error ? err.message : String(err)).replace(
+      /[\r\n]/g,
+      ' ',
+    );
     console.error(`[verify-vsix] ERROR: ${message}`);
     process.exitCode = 1;
   }
