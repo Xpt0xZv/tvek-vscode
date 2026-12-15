@@ -401,6 +401,17 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
     assert.equal(mod.resolveTarget(undefined, 'linux', 'x64', true).target, 'alpine-x64');
 
     assert.throws(() => mod.resolveTarget('freebsd-x64'), /Unsupported target/);
+    for (const protoKey of ['constructor', '__proto__', 'toString', 'valueOf', 'hasOwnProperty']) {
+      assert.throws(() => mod.resolveTarget(protoKey), /Unsupported target/);
+      assert.throws(
+        () => mod.resolveTarget(undefined, protoKey, 'x64', false),
+        /Unsupported host platform\/arch/,
+      );
+    }
+    assert.throws(
+      () => mod.resolveTarget({} as unknown as string),
+      /Unsupported target/,
+    );
     assert.throws(
       () => mod.resolveTarget(undefined, 'linux', 'arm64', true),
       /Unsupported host platform\/arch "alpine-arm64"/,
@@ -739,6 +750,35 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
     assert.throws(
       () => mod.extractZipEntry(symlinkZip, 'tvek-x86_64-pc-windows-msvc/tvek.exe'),
       /symbolic links are forbidden/,
+    );
+
+    // Non-regular Unix special file types inside zip (FIFO, char, block, socket) rejected
+    for (const specialMode of [0o010644, 0o020644, 0o060644, 0o140644]) {
+      const specialZip = buildZip(mod.computeCrc32, [
+        {
+          name: 'tvek-x86_64-pc-windows-msvc/tvek.exe',
+          data: expectedExe,
+          unixMode: specialMode,
+        },
+      ]);
+      assert.throws(
+        () => mod.extractZipEntry(specialZip, 'tvek-x86_64-pc-windows-msvc/tvek.exe'),
+        /unsupported Unix file type/,
+        `Expected rejection for unixMode 0o${specialMode.toString(8)}`,
+      );
+    }
+
+    // MS-DOS externalAttrs with unixModeType=0 remains accepted
+    const dosZip = buildZip(mod.computeCrc32, [
+      {
+        name: 'tvek-x86_64-pc-windows-msvc/tvek.exe',
+        data: expectedExe,
+        unixMode: 0,
+      },
+    ]);
+    assert.deepEqual(
+      mod.extractZipEntry(dosZip, 'tvek-x86_64-pc-windows-msvc/tvek.exe'),
+      expectedExe,
     );
 
     // Encrypted zip entry
@@ -1532,34 +1572,146 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
     assert.equal(snippetNoNotices.tvekNoticesSha256, null);
     assert.ok(absentWarnings.some((w) => w.includes('THIRD-PARTY-NOTICES.txt')));
 
-    // gh attestation verify hard cryptographic failure throws
-    await assert.rejects(
-      () =>
-        pinMod.generatePins({
-          version: '0.1.4',
-          warnFn: () => {},
-          spawnFn: (_cmd, args) => {
-            if (args[0] === '--version') {
-              return { status: 0, stdout: 'gh version 2.0.0' };
-            }
-            return {
-              status: 1,
-              stderr: 'Verification failed: artifact digest does not match attestation subject',
-            };
-          },
-          downloadFn: async (url: string) => {
-            if (url.endsWith('/SHA256SUMS')) {
-              return sumsWithNotices;
-            }
-            if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
-              return noticesPayload;
-            }
-            const filename = url.split('/').pop() ?? '';
-            return archiveBuffers.get(filename)!;
-          },
-        }),
-      /gh attestation verify failed/,
+    const standardDownloadFn = async (url: string) => {
+      if (url.endsWith('/SHA256SUMS')) {
+        return sumsWithNotices;
+      }
+      if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
+        return noticesPayload;
+      }
+      const filename = url.split('/').pop() ?? '';
+      return archiveBuffers.get(filename)!;
+    };
+
+    // gh attestation verify fails closed on missing attestations, 404, 403, or cryptographic errors
+    for (const failStderr of [
+      'Verification failed: artifact digest does not match attestation subject',
+      'error: no attestations were found for tvek-x86_64-pc-windows-msvc.zip',
+      'no attestations found',
+      'resource not found',
+      'HTTP 404: Not Found',
+      'HTTP 403 Forbidden',
+      'signature authentication failed',
+    ]) {
+      await assert.rejects(
+        () =>
+          pinMod.generatePins({
+            version: '0.1.4',
+            warnFn: () => {},
+            spawnFn: (_cmd, args) => {
+              if (args[0] === '--version') {
+                return { status: 0, stdout: 'gh version 2.0.0' };
+              }
+              return { status: 1, stderr: failStderr };
+            },
+            downloadFn: standardDownloadFn,
+          }),
+        /gh attestation verify failed/,
+        `Expected fail-closed rejection for stderr "${failStderr}"`,
+      );
+    }
+
+    // gh CLI unavailable / unauthenticated outputs skip with warning when --skip-attestation is omitted
+    for (const unauthStderr of [
+      'You are not logged into any GitHub hosts. Run gh auth login to authenticate.',
+      'To get started with GitHub CLI, please run:  gh auth login',
+      'not logged in',
+      'spawn gh ENOENT',
+      'HTTP 401: Bad credentials',
+    ]) {
+      const unauthWarnings: string[] = [];
+      const unauthSnippet = await pinMod.generatePins({
+        version: '0.1.4',
+        warnFn: (msg) => unauthWarnings.push(msg),
+        spawnFn: (_cmd, args) => {
+          if (args[0] === '--version') {
+            return { status: 0, stdout: 'gh version 2.0.0' };
+          }
+          return { status: 1, stderr: unauthStderr };
+        },
+        downloadFn: standardDownloadFn,
+      });
+      assert.equal(unauthSnippet.tvekVersion, '0.1.4');
+      assert.ok(
+        unauthWarnings.some((w) => w.includes('gh CLI is unavailable or unauthenticated')),
+        `Expected unavailability/unauthenticated warning for "${unauthStderr}"`,
+      );
+    }
+
+    // gh attestation verify succeeds cleanly for all 7 archives with zero warnings
+    const verifiedCalls: string[] = [];
+    const okWarnings: string[] = [];
+    const okSnippet = await pinMod.generatePins({
+      version: '0.1.4',
+      warnFn: (msg) => okWarnings.push(msg),
+      spawnFn: (_cmd, args) => {
+        if (args[0] === '--version') {
+          return { status: 0, stdout: 'gh version 2.60.0' };
+        }
+        verifiedCalls.push(args[2] ?? '');
+        return { status: 0, stdout: 'Verification succeeded!' };
+      },
+      downloadFn: standardDownloadFn,
+    });
+    assert.equal(okSnippet.tvekVersion, '0.1.4');
+    assert.equal(verifiedCalls.length, Object.keys(mod.TARGETS).length);
+    assert.equal(okWarnings.length, 0);
+
+    // Word-boundary and stdout edge cases: HTTP 4010 and stdout "no attestations found" fail closed
+    for (const extraFail of [
+      { status: 1, stderr: 'HTTP 4010: Gateway failure' },
+      { status: 1, stdout: 'no attestations found' },
+      { status: 1, error: Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }) },
+    ]) {
+      await assert.rejects(
+        () =>
+          pinMod.generatePins({
+            version: '0.1.4',
+            warnFn: () => {},
+            spawnFn: (_cmd, args) =>
+              args[0] === '--version' ? { status: 0, stdout: 'gh version 2.60.0' } : extraFail,
+            downloadFn: standardDownloadFn,
+          }),
+        /gh attestation verify failed/,
+      );
+    }
+
+    // --skip-attestation bypasses gh entirely and fetches THIRD-PARTY-NOTICES.txt concurrently with target archives
+    let spawnCalls = 0;
+    let completedDownloads = 0;
+    let completedWhenNoticesStarted = -1;
+    const concurrentStartedUrls: string[] = [];
+    const concurrentSnippet = await pinMod.generatePins({
+      version: '0.1.4',
+      skipAttestation: true,
+      spawnFn: () => {
+        spawnCalls++;
+        return { status: 1, stderr: 'must not run' };
+      },
+      downloadFn: async (url: string) => {
+        if (url.endsWith('/SHA256SUMS')) {
+          return sumsWithNotices;
+        }
+        concurrentStartedUrls.push(url);
+        if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
+          completedWhenNoticesStarted = completedDownloads;
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        completedDownloads++;
+        if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
+          return noticesPayload;
+        }
+        return archiveBuffers.get(url.split('/').pop() ?? '')!;
+      },
+    });
+    assert.equal(spawnCalls, 0);
+    assert.equal(concurrentSnippet.tvekNoticesSha256, noticesDigest);
+    assert.equal(
+      completedWhenNoticesStarted,
+      0,
+      'THIRD-PARTY-NOTICES.txt must start concurrently in the same Promise.all batch as target archives',
     );
+    assert.equal(concurrentStartedUrls.length, Object.keys(mod.TARGETS).length + 1);
 
     // Tampered archive fails SHA-256 verification before attestation or output
     await assert.rejects(
@@ -1922,7 +2074,17 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
         );
       }
 
-      // Real CLI rejects --version override and --require-notices (when null) before network
+      // Real CLI rejects --target prototype keys, --version override, and --require-notices before network
+      for (const protoTarget of ['constructor', 'toString']) {
+        const cliProto = spawnSync(
+          process.execPath,
+          [scriptPath, '--target', protoTarget],
+          { encoding: 'utf8', env: { ...process.env, TVEK_LOCAL_BIN: '', TVEK_VERSION: '' } },
+        );
+        assert.equal(cliProto.status, 1);
+        assert.match(cliProto.stderr, /Unsupported target/);
+      }
+
       const cliBadVer = spawnSync(
         process.execPath,
         [scriptPath, '--target=linux-x64', '--version=9.9.9'],

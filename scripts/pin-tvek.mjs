@@ -16,7 +16,7 @@ import {
 } from './fetch-binary.mjs';
 
 const ATTESTATION_ABSENT_REGEX =
-  /no attestations?\s+(?:were\s+)?found|not found|HTTP 404|404 Not Found|not logged into|gh auth login|authentication|HTTP 401|HTTP 403/i;
+  /\bENOENT\b|not logged in(?:to)?|gh auth login|HTTP 401\b/i;
 
 function isNotFoundDownloadError(err) {
   if (!(err instanceof Error)) {
@@ -80,7 +80,7 @@ export function verifyAttestationsWithGh(
 
       if (ATTESTATION_ABSENT_REGEX.test(combinedOutput)) {
         warnFn(
-          `Attestations absent or gh unauthenticated for "${safeName}" (${combinedOutput.split(/\r?\n/)[0] ?? 'unavailable'}); skipping provenance attestation verification.`,
+          `gh CLI is unavailable or unauthenticated for "${safeName}" (${combinedOutput.split(/\r?\n/)[0] ?? 'unavailable'}); skipping provenance attestation verification.`,
         );
         return { verified: false, skipped: true };
       }
@@ -93,6 +93,26 @@ export function verifyAttestationsWithGh(
     return { verified: true, skipped: false };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function fetchNoticesSha256(downloadFn, baseUrl, sumsMap, resolvedVer) {
+  try {
+    const noticesBytes = await downloadFn(`${baseUrl}/${NOTICES_FILENAME}`);
+    if (!Buffer.isBuffer(noticesBytes) || noticesBytes.length === 0) {
+      throw new Error(`Downloaded ${NOTICES_FILENAME} for v${resolvedVer} is empty or invalid.`);
+    }
+    const noticesSha = crypto.createHash('sha256').update(noticesBytes).digest('hex');
+    const sumsNoticesSha = sumsMap.get(NOTICES_FILENAME);
+    if (sumsNoticesSha !== undefined) {
+      verifySha256(noticesBytes, sumsNoticesSha);
+    }
+    return { sha256: noticesSha, absent: false };
+  } catch (err) {
+    if (!sumsMap.has(NOTICES_FILENAME) && isNotFoundDownloadError(err)) {
+      return { sha256: null, absent: true };
+    }
+    throw err;
   }
 }
 
@@ -118,53 +138,39 @@ export async function generatePins({
     }
   }
 
-  const downloadedArchives = await Promise.all(
-    targetList.map(async (targetInfo) => {
-      const archiveBytes = await downloadFn(`${baseUrl}/${targetInfo.archive}`);
-      const expectedSha256 = sumsMap.get(targetInfo.archive);
-      verifySha256(archiveBytes, expectedSha256);
-      return {
-        target: targetInfo.target,
-        archiveName: targetInfo.archive,
-        sha256: expectedSha256,
-        bytes: archiveBytes,
-      };
-    }),
-  );
+  const [downloadedArchives, noticesResult] = await Promise.all([
+    Promise.all(
+      targetList.map(async (targetInfo) => {
+        const archiveBytes = await downloadFn(`${baseUrl}/${targetInfo.archive}`);
+        const expectedSha256 = sumsMap.get(targetInfo.archive);
+        verifySha256(archiveBytes, expectedSha256);
+        return skipAttestation
+          ? { target: targetInfo.target, sha256: expectedSha256 }
+          : {
+              target: targetInfo.target,
+              archiveName: targetInfo.archive,
+              sha256: expectedSha256,
+              bytes: archiveBytes,
+            };
+      }),
+    ),
+    fetchNoticesSha256(downloadFn, baseUrl, sumsMap, resolvedVer),
+  ]);
 
   const tvekSha256 = {};
   for (const entry of downloadedArchives) {
     tvekSha256[entry.target] = entry.sha256;
   }
 
-  let tvekNoticesSha256;
-  try {
-    const noticesBytes = await downloadFn(`${baseUrl}/${NOTICES_FILENAME}`);
-    if (!Buffer.isBuffer(noticesBytes) || noticesBytes.length === 0) {
-      throw new Error(`Downloaded ${NOTICES_FILENAME} for v${resolvedVer} is empty or invalid.`);
-    }
-    const noticesSha = crypto.createHash('sha256').update(noticesBytes).digest('hex');
-    const sumsNoticesSha = sumsMap.get(NOTICES_FILENAME);
-    if (sumsNoticesSha !== undefined) {
-      verifySha256(noticesBytes, sumsNoticesSha);
-    }
-    tvekNoticesSha256 = noticesSha;
-  } catch (err) {
-    if (!sumsMap.has(NOTICES_FILENAME) && isNotFoundDownloadError(err)) {
-      warnFn(
-        `Upstream ${NOTICES_FILENAME} was not published for v${resolvedVer}; setting "tvekNoticesSha256" to null.`,
-      );
-      tvekNoticesSha256 = null;
-    } else {
-      throw err;
-    }
+  if (noticesResult.absent) {
+    warnFn(
+      `Upstream ${NOTICES_FILENAME} was not published for v${resolvedVer}; setting "tvekNoticesSha256" to null.`,
+    );
   }
+  const tvekNoticesSha256 = noticesResult.sha256;
 
   if (!skipAttestation) {
-    verifyAttestationsWithGh(
-      downloadedArchives.map(({ archiveName, bytes }) => ({ archiveName, bytes })),
-      { spawnFn, warnFn },
-    );
+    verifyAttestationsWithGh(downloadedArchives, { spawnFn, warnFn });
   }
 
   return {
