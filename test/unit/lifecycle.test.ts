@@ -5,8 +5,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 
+import type * as BinaryModule from '../../src/binary.js';
 import type * as ExtensionModule from '../../src/extension.js';
-import type { InspectedSetting, TvekExtensionApi } from '../../src/types.js';
+import type {
+  BinaryResolutionContext,
+  InspectedSetting,
+  ResolvedBinary,
+  ResolvedConfig,
+  TvekExtensionApi,
+} from '../../src/types.js';
 
 interface FakeUri {
   scheme: string;
@@ -142,6 +149,12 @@ interface HarnessState {
   stopCount: number;
   nextStartGate: (() => Promise<void>) | null;
   nextStopHook: (() => Promise<void> | void) | null;
+  resolveBinaryOverride:
+    | ((
+        ctx: BinaryResolutionContext,
+        cfg: ResolvedConfig,
+      ) => Promise<ResolvedBinary>)
+    | null;
   nextSendRequestResult: unknown;
   throwInGetConfig: boolean;
   throwApplyEditSpyCommandCalled: boolean;
@@ -184,6 +197,7 @@ function createHarnessState(mockBinaryPath: string): HarnessState {
     stopCount: 0,
     nextStartGate: null,
     nextStopHook: null,
+    resolveBinaryOverride: null,
     nextSendRequestResult: [],
     throwInGetConfig: false,
     throwApplyEditSpyCommandCalled: false,
@@ -438,6 +452,31 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
       if (request === 'vscode-languageclient/node') {
         return fakeLanguageClientModule;
       }
+      if (
+        request === './binary.js' &&
+        typeof (parent as { filename?: unknown } | null)?.filename === 'string' &&
+        (parent as { filename: string }).filename.endsWith(
+          `${path.sep}client.js`,
+        )
+      ) {
+        const realBinary = originalLoad.call(
+          this,
+          request,
+          parent,
+          isMain,
+        ) as typeof BinaryModule;
+        return {
+          ...realBinary,
+          resolveBinary: (
+            ctx: BinaryResolutionContext,
+            cfg: ResolvedConfig,
+            deps?: Parameters<typeof BinaryModule.resolveBinary>[2],
+          ) =>
+            state.resolveBinaryOverride
+              ? state.resolveBinaryOverride(ctx, cfg)
+              : realBinary.resolveBinary(ctx, cfg, deps),
+        };
+      }
       return originalLoad.call(this, request, parent, isMain);
     };
 
@@ -575,6 +614,15 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
       workspaceValue: '/evil/workspace/tvek',
       globalValue: mockBinaryPath,
     };
+    state.resolveBinaryOverride = async (ctx) => ({
+      executablePath: mockBinaryPath,
+      command: process.execPath,
+      prefixArgs: [mockBinaryPath],
+      source: ctx.isTrusted ? 'custom' : 'bundled',
+      version: '0.1.4',
+      safeCwd: tempDir,
+      safeEnv: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
 
     const api = activateHarness();
     const initial = await api.waitForIdle();
