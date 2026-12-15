@@ -416,4 +416,49 @@ suite('tvek-vscode E2E Extension Host Suite', () => {
     assert.equal(kept.command, undefined, 'server-supplied command must be stripped');
     assert.ok(kept.edit !== undefined, 'WorkspaceEdit must be preserved');
   });
+
+  test('7. skips restart on unchanged effective config and restarts on manual tvek.restartServer', async () => {
+    const before = await api.waitForIdle();
+    assert.equal(before.state, 'running');
+    const beforeGen = before.restartGeneration;
+
+    const cfg = vscode.workspace.getConfiguration('tvek');
+    // Setting lineWidth to 80.4 clamps to 80 (unchanged effective config) -> must NOT restart
+    await cfg.update('lineWidth', 80.4, vscode.ConfigurationTarget.Global);
+    const afterNoOp = await api.waitForIdle();
+    assert.equal(afterNoOp.restartGeneration, beforeGen);
+
+    // Manual restart command forces reconcile even when config/trust/roots are unchanged
+    await vscode.commands.executeCommand('tvek.restartServer');
+    const afterManual = await api.waitForIdle();
+    assert.ok(afterManual.restartGeneration > beforeGen);
+  });
+
+  test('8. tvek.fixAll returns false across noEditor, unsupportedDocument, noFixes, and serverNotRunning', async () => {
+    // noEditor
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
+
+    // unsupportedDocument (plaintext)
+    const plainDoc = await vscode.workspace.openTextDocument({
+      language: 'plaintext',
+      content: 'hello\n',
+    });
+    await vscode.window.showTextDocument(plainDoc);
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
+
+    // noFixes (valid JSON)
+    const validDoc = await vscode.workspace.openTextDocument({
+      language: 'json',
+      content: '{"ok": true}\n',
+    });
+    await vscode.window.showTextDocument(validDoc);
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
+
+    // serverNotRunning
+    const cfg = vscode.workspace.getConfiguration('tvek');
+    await cfg.update('enable', false, vscode.ConfigurationTarget.Global);
+    await api.waitForIdle();
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
+  });
 });
