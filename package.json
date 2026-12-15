@@ -4,6 +4,16 @@
   "description": "Fast RFC 8259 JSON & JSONC linter, formatter, and Language Server powered by tvek.",
   "version": "0.1.1",
   "tvekVersion": "0.1.4",
+  "tvekSha256": {
+    "win32-x64": "631b601b659071fb10b66b2607462a13584df28a78ffd4fdfab42db024a4542b",
+    "win32-arm64": "d77ad5fb789a87d8c814ace52e69a31a8e866aae15adaf266c70082c484968dd",
+    "linux-x64": "8dce10c7d1782fec342ac20e85631b9f985e86a85d597e88e443e05d8fa6f924",
+    "linux-arm64": "4558a81228246ff56c32a48663a3cbf98aef921741cb4db9b1799121a866accf",
+    "darwin-x64": "e8a55593fd5bb165a33284c8ecb1be8797c14a422ef455834f7334bc2b85bdc6",
+    "darwin-arm64": "dadff03f00b6e4766404c73dc1642ce791f5180fc1d36e5eeff13b570c390d99",
+    "alpine-x64": "a2d5df9f00a1f4de85aa7e4ff256bf80cc408a520b70d8f5dedd843cccf56064"
+  },
+  "tvekNoticesSha256": null,
   "publisher": "xpt0xzv",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -160,7 +170,7 @@
           ],
           "default": "off",
           "scope": "window",
-          "description": "Trace LSP JSON-RPC messages between VS Code and the tvek server."
+          "description": "Traces LSP traffic to the tvek Output channel. 'verbose' logs full message payloads, including complete document contents that may contain secrets. Keep 'off' unless debugging, and redact before sharing logs."
         }
       }
     }
@@ -170,12 +180,12 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test scripts .vscode-test.mjs",
     "check": "npm run typecheck && npm run lint",
-    "compile-tests": "tsc -p tsconfig.test.json",
+    "compile-tests": "node -e \"require('node:fs').rmSync('out-test',{recursive:true,force:true})\" && tsc -p tsconfig.test.json",
     "test:unit": "npm run compile-tests && node --test \"out-test/test/unit/*.test.js\"",
     "test:e2e": "npm run build && npm run compile-tests && vscode-test",
     "test": "npm run test:unit && npm run test:e2e",
     "fetch-binary": "node scripts/fetch-binary.mjs",
-    "package:vsix": "vsce package --no-dependencies --skip-license"
+    "package:vsix": "vsce package --no-dependencies"
   },
   "dependencies": {
     "vscode-languageclient": "^12.0.0"
@@ -196,9 +206,9 @@
     "typescript-eslint": "^8.75.0"
   },
   "overrides": {
-    "diff@>=6.0.0 <=8.0.2": ">=8.0.3",
-    "glob@>=9.0.0 <=14.0.1": ">=14.0.2",
+    "diff@>=6.0.0 <=8.0.2": "^8.0.3",
+    "glob@>=9.0.0 <=14.0.1": "^14.0.2",
     "minimatch@>=7.0.0 <11.0.10": "^11.0.10",
-    "serialize-javascript@<=7.1.2": ">=7.1.3"
+    "serialize-javascript@<=7.1.2": "^7.1.3"
   }
 }
