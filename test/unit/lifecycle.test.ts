@@ -224,7 +224,9 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
   let activeDisposables: { dispose(): unknown }[] = [];
 
   before(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvek-lifecycle-'));
+    tempDir = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'tvek-lifecycle-')),
+    );
     const fixtureSrc = path.resolve(
       __dirname,
       '..',
@@ -948,10 +950,15 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
   });
 
   it('reconcileInternal passes snapshotted workspaceRoots to resolveBinary when folders mutate during stop', async () => {
-    const rootA = fs.mkdtempSync(path.join(tempDir, 'root-a-'));
-    const rootB = fs.mkdtempSync(path.join(tempDir, 'root-b-'));
+    const rootA = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(tempDir, 'root-a-')),
+    );
+    const rootB = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(tempDir, 'root-b-')),
+    );
     const binA = path.join(rootA, 'rel-tvek.mjs');
     fs.copyFileSync(mockBinaryPath, binA);
+    const expectedBinA = await fs.promises.realpath(binA);
 
     state.workspaceFolders = [
       {
@@ -965,7 +972,7 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
     const api = activateHarness();
     const initial = await api.waitForIdle();
     assert.equal(initial.state, 'running');
-    assert.equal(initial.binary?.executablePath, fs.realpathSync(binA));
+    assert.equal(initial.binary?.executablePath, expectedBinA);
 
     // Mutate workspaceFolders to rootB (which lacks rel-tvek.mjs) while stop() is running
     state.nextStopHook = () => {
@@ -983,7 +990,7 @@ describe('extension lifecycle, reconcile gating, A4 client filtering, and A10 fe
     await restartCmd();
     const afterRestart = await api.waitForIdle();
     assert.equal(afterRestart.state, 'running');
-    assert.equal(afterRestart.binary?.executablePath, fs.realpathSync(binA));
+    assert.equal(afterRestart.binary?.executablePath, expectedBinA);
 
     // Subsequent workspace folder change notification sees rootB !== snapshotted rootA and reconciles
     for (const cb of state.folderListeners) {
