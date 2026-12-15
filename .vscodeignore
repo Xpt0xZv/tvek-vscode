@@ -1,8 +1,10 @@
 **
 !dist/**
 !bundled/bin/**
+!bundled/THIRD-PARTY-NOTICES.txt
 !package.json
 !README.md
 !CHANGELOG.md
+!LICENSE
 !LICENSE-MIT
 !LICENSE-APACHE

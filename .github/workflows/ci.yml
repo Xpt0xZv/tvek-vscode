@@ -93,42 +93,7 @@ jobs:
         run: |
           host_target="$(node -e "import('./scripts/fetch-binary.mjs').then(m => process.stdout.write(m.resolveTarget().target))")"
           vsix_path="tvek-vscode-${host_target}-ci.vsix"
-          npx --no-install vsce package --no-dependencies --skip-license --target "$host_target" -o "$vsix_path"
+          npx --no-install vsce package --no-dependencies --target "$host_target" -o "$vsix_path"
           test -s "$vsix_path"
-          VSIX_CHECK_PATH="$vsix_path" HOST_TARGET="$host_target" node -e '
-            const fs = require("node:fs");
-            const yauzl = require("yauzl");
-            const vsixPath = process.env.VSIX_CHECK_PATH;
-            const target = process.env.HOST_TARGET;
-            const expectedBin = target.startsWith("win32-")
-              ? "extension/bundled/bin/tvek.exe"
-              : "extension/bundled/bin/tvek";
-            if (!fs.existsSync(vsixPath) || fs.statSync(vsixPath).size === 0) {
-              throw new Error("VSIX file missing or empty: " + vsixPath);
-            }
-            yauzl.open(vsixPath, { lazyEntries: true }, (err, zip) => {
-              if (err) throw err;
-              const entries = new Set();
-              zip.readEntry();
-              zip.on("entry", (entry) => {
-                entries.add(entry.fileName);
-                zip.readEntry();
-              });
-              zip.on("end", () => {
-                for (const req of ["extension/dist/extension.js", "extension/package.json", expectedBin]) {
-                  if (!entries.has(req)) {
-                    console.error("Missing required VSIX entry:", req);
-                    process.exit(1);
-                  }
-                }
-                for (const name of entries) {
-                  if (name.startsWith("extension/node_modules/") || name.startsWith("extension/src/")) {
-                    console.error("Unexpected excluded entry inside VSIX:", name);
-                    process.exit(1);
-                  }
-                }
-                console.log("Verified VSIX entries (" + entries.size + " total) for " + target);
-              });
-            });
-          '
+          node scripts/verify-vsix.mjs --vsix "$vsix_path" --target "$host_target"
           rm -f "$vsix_path"

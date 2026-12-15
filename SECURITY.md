@@ -44,6 +44,14 @@ Please include:
   - Archive bytes are verified against `SHA256SUMS` using constant-time `crypto.timingSafeEqual` **before** any decompression or header parsing occurs.
   - `.zip` and `.tar.gz` archives are extracted in-memory in pure Node.js (`node:zlib`) with USTAR checksum and CRC-32 validation, rejecting `..` traversal segments, leading slashes, Windows drive prefixes, symlinks, hardlinks, and special device nodes.
 
+## Diagnostic Tracing
+
+The `tvek.trace.server` setting controls LSP JSON-RPC tracing to the **tvek** Output channel (`"off"` by default, `"messages"`, or `"verbose"`).
+
+- Setting `tvek.trace.server` to `"verbose"` logs full LSP message payloads, including **complete JSON and JSONC document contents** that may contain secrets, credentials, tokens, or PII.
+- Keep `tvek.trace.server` set to `"off"` during normal operation and enable `"verbose"` only temporarily while actively debugging an issue.
+- Always inspect and redact sensitive contents from trace logs before sharing them in bug reports, support threads, or public issues.
+
 ## Verifying Release Artifacts
 
 Official `.vsix` packages attached to GitHub Releases include cryptographic SLSA build provenance attestations and `SHA256SUMS` digests.
