@@ -9,6 +9,9 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 
 export const SEMVER_REGEX = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+export const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+export const UPSTREAM_REPO = 'Xpt0xZv/tvek';
+export const NOTICES_FILENAME = 'THIRD-PARTY-NOTICES.txt';
 export const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024; // 128 MiB
 export const DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -151,13 +154,12 @@ export function resolveTarget(
   isAlpine = detectAlpineLinux(),
 ) {
   if (explicitTarget) {
-    const entry = TARGETS[explicitTarget];
-    if (!entry) {
+    if (typeof explicitTarget !== 'string' || !Object.hasOwn(TARGETS, explicitTarget)) {
       throw new Error(
         `Unsupported target "${explicitTarget}". Supported targets: ${Object.keys(TARGETS).join(', ')}`,
       );
     }
-    return entry;
+    return TARGETS[explicitTarget];
   }
 
   let inferredKey;
@@ -167,13 +169,12 @@ export function resolveTarget(
     inferredKey = `${platform}-${arch}`;
   }
 
-  const entry = TARGETS[inferredKey];
-  if (!entry) {
+  if (!Object.hasOwn(TARGETS, inferredKey)) {
     throw new Error(
       `Unsupported host platform/arch "${inferredKey}". Supported targets: ${Object.keys(TARGETS).join(', ')}`,
     );
   }
-  return entry;
+  return TARGETS[inferredKey];
 }
 
 export function validateArchiveEntryPath(entryPath) {
@@ -241,6 +242,108 @@ export function parseSha256Sums(content) {
     throw new Error('SHA256SUMS did not contain any valid digest entries.');
   }
   return digests;
+}
+
+export function digestsEqual(hexA, hexB) {
+  if (
+    typeof hexA !== 'string' ||
+    typeof hexB !== 'string' ||
+    !/^[0-9a-fA-F]{64}$/.test(hexA) ||
+    !/^[0-9a-fA-F]{64}$/.test(hexB)
+  ) {
+    return false;
+  }
+  const bufA = Buffer.from(hexA.toLowerCase(), 'hex');
+  const bufB = Buffer.from(hexB.toLowerCase(), 'hex');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function validateTvekSha256Map(shaMap) {
+  if (typeof shaMap !== 'object' || shaMap === null || Array.isArray(shaMap)) {
+    throw new Error(
+      'Invalid "tvekSha256" in package.json: expected an object mapping all 7 supported targets to 64-char lowercase hex SHA-256 digests.',
+    );
+  }
+
+  const expectedKeys = Object.keys(TARGETS);
+  const actualKeys = Object.keys(shaMap);
+
+  for (const key of actualKeys) {
+    if (!Object.hasOwn(TARGETS, key)) {
+      throw new Error(
+        `Invalid "tvekSha256" in package.json: unexpected extra target key "${key}".`,
+      );
+    }
+  }
+
+  const validated = Object.create(null);
+  for (const targetKey of expectedKeys) {
+    if (!Object.hasOwn(shaMap, targetKey)) {
+      throw new Error(
+        `Invalid "tvekSha256" in package.json: missing pinned digest for target "${targetKey}".`,
+      );
+    }
+    const digest = shaMap[targetKey];
+    if (typeof digest !== 'string' || !SHA256_HEX_REGEX.test(digest)) {
+      throw new Error(
+        `Invalid "tvekSha256" digest for "${targetKey}" in package.json: expected 64 lowercase hexadecimal characters.`,
+      );
+    }
+    validated[targetKey] = digest;
+  }
+
+  return Object.freeze(validated);
+}
+
+export function validateNoticesSha256(rawValue, { required = false } = {}) {
+  if (rawValue === null || rawValue === undefined) {
+    if (required) {
+      throw new Error(
+        `Missing pinned digest for upstream ${NOTICES_FILENAME}: package.json "tvekNoticesSha256" is ${rawValue === null ? 'null' : 'missing'}. Pin the SHA-256 of upstream ${NOTICES_FILENAME} before running with --require-notices.`,
+      );
+    }
+    return null;
+  }
+  if (typeof rawValue !== 'string' || !SHA256_HEX_REGEX.test(rawValue)) {
+    throw new Error(
+      `Invalid "tvekNoticesSha256" in package.json for upstream ${NOTICES_FILENAME}: expected null or 64 lowercase hexadecimal characters.`,
+    );
+  }
+  return rawValue;
+}
+
+export function loadPackagePins(
+  packageJsonPath = path.join(REPO_ROOT, 'package.json'),
+  { requireNotices = false } = {},
+) {
+  if (!fs.existsSync(packageJsonPath)) {
+    throw new Error(`Cannot load pinned tvek digests: "${packageJsonPath}" does not exist.`);
+  }
+  let pkg;
+  try {
+    pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`Failed to parse "${packageJsonPath}" as JSON.`, { cause: err });
+  }
+  if (typeof pkg !== 'object' || pkg === null || Array.isArray(pkg)) {
+    throw new Error(`Invalid package.json at "${packageJsonPath}": expected JSON object.`);
+  }
+
+  const sha256Map = validateTvekSha256Map(pkg.tvekSha256);
+
+  if (typeof pkg.tvekVersion !== 'string' || pkg.tvekVersion.trim() === '') {
+    throw new Error(
+      'Invalid or missing "tvekVersion" in package.json: no pinned digest; bump pins or use TVEK_LOCAL_BIN.',
+    );
+  }
+  const pinnedVersion = validateVersion(pkg.tvekVersion);
+  const noticesSha256 = validateNoticesSha256(pkg.tvekNoticesSha256, { required: requireNotices });
+
+  return {
+    pinnedVersion,
+    sha256Map,
+    noticesSha256,
+  };
 }
 
 export function verifySha256(buffer, expectedHex) {
@@ -451,18 +554,12 @@ export function extractTarGzEntry(
   return extracted;
 }
 
-export function extractZipEntry(
-  zipBuffer,
-  expectedEntry,
-  maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
-) {
+export function parseZipCentralDirectoryBounds(zipBuffer, archiveLabel = 'zip archive') {
   if (!Buffer.isBuffer(zipBuffer)) {
-    throw new Error('extractZipEntry expects a Buffer.');
+    throw new Error(`Expected a Buffer for ${archiveLabel}.`);
   }
-  const normalizedTarget = validateArchiveEntryPath(expectedEntry);
-
   if (zipBuffer.length < 22) {
-    throw new Error('Invalid zip archive: buffer shorter than End of Central Directory record.');
+    throw new Error(`Invalid ${archiveLabel}: buffer shorter than End of Central Directory record.`);
   }
 
   const minEocdOffset = Math.max(0, zipBuffer.length - 22 - 0xffff);
@@ -478,7 +575,7 @@ export function extractZipEntry(
   }
 
   if (eocdOffset === -1) {
-    throw new Error('Invalid zip archive: End of Central Directory signature not found.');
+    throw new Error(`Invalid ${archiveLabel}: End of Central Directory signature not found.`);
   }
 
   const diskNumber = zipBuffer.readUInt16LE(eocdOffset + 4);
@@ -489,108 +586,254 @@ export function extractZipEntry(
   const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
 
   if (diskNumber !== 0 || cdStartDisk !== 0 || diskEntries !== totalEntries) {
-    throw new Error('Unsupported multi-disk zip archive.');
+    throw new Error(`Unsupported multi-disk ${archiveLabel}.`);
   }
   if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    throw new Error('Unsupported ZIP64 archive.');
+    throw new Error(`Unsupported ZIP64 ${archiveLabel}.`);
   }
   if (cdOffset + cdSize > eocdOffset) {
-    throw new Error('Corrupt zip archive: Central Directory bounds exceed EOCD offset.');
+    throw new Error(`Corrupt ${archiveLabel}: Central Directory bounds exceed EOCD offset.`);
   }
+
+  return {
+    totalEntries,
+    cdSize,
+    cdOffset,
+    cdEnd: cdOffset + cdSize,
+  };
+}
+
+export function parseZipEntryMetadata(
+  zipBuffer,
+  cursor,
+  cdEnd,
+  entryIndex,
+  archiveLabel = 'zip',
+) {
+  if (cursor + 46 > cdEnd || zipBuffer.readUInt32LE(cursor) !== 0x02014b50) {
+    throw new Error(`Invalid Central Directory header at entry ${entryIndex}.`);
+  }
+
+  const flags = zipBuffer.readUInt16LE(cursor + 8);
+  const compressionMethod = zipBuffer.readUInt16LE(cursor + 10);
+  const expectedCrc32 = zipBuffer.readUInt32LE(cursor + 16);
+  const compressedSize = zipBuffer.readUInt32LE(cursor + 20);
+  const uncompressedSize = zipBuffer.readUInt32LE(cursor + 24);
+  const fileNameLen = zipBuffer.readUInt16LE(cursor + 28);
+  const extraLen = zipBuffer.readUInt16LE(cursor + 30);
+  const commentLen = zipBuffer.readUInt16LE(cursor + 32);
+  const externalAttrs = zipBuffer.readUInt32LE(cursor + 38);
+  const localHeaderOffset = zipBuffer.readUInt32LE(cursor + 42);
+
+  const headerEnd = cursor + 46 + fileNameLen + extraLen + commentLen;
+  if (headerEnd > cdEnd) {
+    throw new Error(`Truncated Central Directory entry at index ${entryIndex}.`);
+  }
+
+  if ((flags & 0x01) !== 0) {
+    throw new Error(`Encrypted ${archiveLabel} entries are not supported.`);
+  }
+
+  const unixModeType = (externalAttrs >>> 16) & 0o170000;
+  if (unixModeType === 0o120000) {
+    throw new Error(`Unsafe ${archiveLabel} entry: symbolic links are forbidden.`);
+  }
+  if (unixModeType !== 0 && unixModeType !== 0o100000 && unixModeType !== 0o040000) {
+    throw new Error(
+      `Unsafe ${archiveLabel} entry: unsupported Unix file type 0o${unixModeType.toString(8)}.`,
+    );
+  }
+
+  const rawNameBytes = zipBuffer.subarray(cursor + 46, cursor + 46 + fileNameLen);
+  const rawName = rawNameBytes.toString('utf8');
+  const normalizedName = validateArchiveEntryPath(rawName);
+  const safeName = sanitizeLogText(rawName);
+
+  if (unixModeType === 0o040000 && !rawName.endsWith('/')) {
+    throw new Error(
+      `Invalid ${archiveLabel} directory entry "${safeName}": directory mode requires a trailing "/".`,
+    );
+  }
+
+  const isDirectory = rawName.endsWith('/');
+  if (isDirectory && (compressedSize !== 0 || uncompressedSize !== 0)) {
+    throw new Error(
+      `Invalid ${archiveLabel} directory entry "${safeName}": directory entries must have zero size.`,
+    );
+  }
+
+  return {
+    headerEnd,
+    compressionMethod,
+    expectedCrc32,
+    compressedSize,
+    uncompressedSize,
+    localHeaderOffset,
+    rawNameBytes,
+    rawName,
+    normalizedName,
+    isDirectory,
+  };
+}
+
+export function readValidatedZipLocalPayload(
+  zipBuffer,
+  cdOffset,
+  entry,
+  archiveLabel = 'zip',
+) {
+  const {
+    rawName,
+    rawNameBytes,
+    compressionMethod,
+    compressedSize,
+    localHeaderOffset,
+    isDirectory,
+  } = entry;
+  const safeName = sanitizeLogText(rawName);
+
+  if (
+    localHeaderOffset + 30 > cdOffset ||
+    zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50
+  ) {
+    throw new Error(`Invalid Local File Header for ${archiveLabel} entry "${safeName}".`);
+  }
+
+  const localFlags = zipBuffer.readUInt16LE(localHeaderOffset + 6);
+  if ((localFlags & 0x01) !== 0) {
+    throw new Error(`Encrypted ${archiveLabel} entries are not supported.`);
+  }
+
+  const localCompressionMethod = zipBuffer.readUInt16LE(localHeaderOffset + 8);
+  if (localCompressionMethod !== compressionMethod) {
+    throw new Error(
+      `Local File Header compression method mismatch for ${archiveLabel} entry "${safeName}": CD=${compressionMethod}, LFH=${localCompressionMethod}.`,
+    );
+  }
+
+  const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
+  const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
+  const localNameStart = localHeaderOffset + 30;
+  const localNameEnd = localNameStart + localNameLen;
+  const dataStart = localNameEnd + localExtraLen;
+  const dataEnd = dataStart + compressedSize;
+
+  if (dataEnd > cdOffset) {
+    throw new Error(
+      `${archiveLabel} entry "${safeName}" payload overflows Central Directory.`,
+    );
+  }
+
+  const localNameBytes = zipBuffer.subarray(localNameStart, localNameEnd);
+  if (!rawNameBytes.equals(localNameBytes)) {
+    const safeLocalName = sanitizeLogText(localNameBytes.toString('utf8'));
+    throw new Error(
+      `Local File Header filename mismatch for ${archiveLabel} entry "${safeName}": LFH specifies "${safeLocalName}".`,
+    );
+  }
+
+  if (isDirectory && (localFlags & 0x08) === 0) {
+    const localCompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 18);
+    const localUncompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 22);
+    if (localCompressedSize !== 0 || localUncompressedSize !== 0) {
+      throw new Error(
+        `Invalid ${archiveLabel} directory entry "${safeName}": Local File Header declares non-zero size.`,
+      );
+    }
+  }
+
+  return zipBuffer.subarray(dataStart, dataEnd);
+}
+
+export function inflateAndVerifyZipPayload(
+  compressedSlice,
+  entry,
+  maxOutputLength,
+  archiveLabel = 'zip',
+) {
+  const { rawName, compressionMethod, uncompressedSize, expectedCrc32 } = entry;
+  const safeName = sanitizeLogText(rawName);
+
+  let payload;
+  if (compressionMethod === 0) {
+    payload = compressedSlice;
+  } else if (compressionMethod === 8) {
+    payload = zlib.inflateRawSync(compressedSlice, {
+      maxOutputLength: Math.max(1, maxOutputLength),
+    });
+  } else {
+    throw new Error(
+      `Unsupported ${archiveLabel} compression method ${compressionMethod} for "${safeName}".`,
+    );
+  }
+
+  if (payload.length !== uncompressedSize) {
+    throw new Error(
+      `Uncompressed size mismatch for "${safeName}": expected ${uncompressedSize}, got ${payload.length}.`,
+    );
+  }
+
+  if (payload.length > maxOutputLength) {
+    throw new Error(
+      `${archiveLabel} entry "${safeName}" exceeds maximum uncompressed size (${payload.length} bytes).`,
+    );
+  }
+
+  const actualCrc32 = computeCrc32(payload);
+  if (actualCrc32 !== expectedCrc32) {
+    throw new Error(
+      `CRC-32 mismatch for "${safeName}": expected 0x${expectedCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}.`,
+    );
+  }
+
+  return payload;
+}
+
+export function extractZipEntry(
+  zipBuffer,
+  expectedEntry,
+  maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+) {
+  if (!Buffer.isBuffer(zipBuffer)) {
+    throw new Error('extractZipEntry expects a Buffer.');
+  }
+  const normalizedTarget = validateArchiveEntryPath(expectedEntry);
+  const { totalEntries, cdOffset, cdEnd } = parseZipCentralDirectoryBounds(
+    zipBuffer,
+    'zip archive',
+  );
 
   let cursor = cdOffset;
   let extracted = null;
 
   for (let i = 0; i < totalEntries; i++) {
-    if (cursor + 46 > eocdOffset || zipBuffer.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new Error(`Invalid Central Directory header at entry ${i}.`);
-    }
+    const entry = parseZipEntryMetadata(zipBuffer, cursor, cdEnd, i, 'zip');
+    const compressedSlice = readValidatedZipLocalPayload(zipBuffer, cdOffset, entry, 'zip');
 
-    const flags = zipBuffer.readUInt16LE(cursor + 8);
-    const compressionMethod = zipBuffer.readUInt16LE(cursor + 10);
-    const expectedCrc32 = zipBuffer.readUInt32LE(cursor + 16);
-    const compressedSize = zipBuffer.readUInt32LE(cursor + 20);
-    const uncompressedSize = zipBuffer.readUInt32LE(cursor + 24);
-    const fileNameLen = zipBuffer.readUInt16LE(cursor + 28);
-    const extraLen = zipBuffer.readUInt16LE(cursor + 30);
-    const commentLen = zipBuffer.readUInt16LE(cursor + 32);
-    const externalAttrs = zipBuffer.readUInt32LE(cursor + 38);
-    const localHeaderOffset = zipBuffer.readUInt32LE(cursor + 42);
-
-    const headerEnd = cursor + 46 + fileNameLen + extraLen + commentLen;
-    if (headerEnd > eocdOffset) {
-      throw new Error(`Truncated Central Directory entry at index ${i}.`);
-    }
-
-    if ((flags & 0x01) !== 0) {
-      throw new Error('Encrypted zip entries are not supported.');
-    }
-
-    const unixModeType = (externalAttrs >>> 16) & 0o170000;
-    if (unixModeType === 0o120000) {
-      throw new Error('Unsafe zip entry: symbolic links are forbidden.');
-    }
-
-    const rawName = zipBuffer.subarray(cursor + 46, cursor + 46 + fileNameLen).toString('utf8');
-    const normalizedName = validateArchiveEntryPath(rawName);
-    const isDirectory = rawName.endsWith('/') || unixModeType === 0o040000;
-
-    if (!isDirectory && normalizedName === normalizedTarget) {
+    if (!entry.isDirectory && entry.normalizedName === normalizedTarget) {
       if (extracted !== null) {
         throw new Error(`Duplicate binary entry "${normalizedTarget}" in zip archive.`);
       }
-      if (uncompressedSize > maxUncompressedBytes) {
+      if (entry.uncompressedSize > maxUncompressedBytes) {
         throw new Error(
-          `Zip entry "${rawName}" exceeds maximum uncompressed size (${uncompressedSize} bytes).`,
-        );
-      }
-      if (
-        localHeaderOffset + 30 > cdOffset ||
-        zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50
-      ) {
-        throw new Error(`Invalid Local File Header for "${rawName}".`);
-      }
-
-      const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
-      const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
-      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-      const dataEnd = dataStart + compressedSize;
-
-      if (dataEnd > cdOffset) {
-        throw new Error(`Zip entry "${rawName}" payload overflows Central Directory.`);
-      }
-
-      const compressedSlice = zipBuffer.subarray(dataStart, dataEnd);
-      let payload;
-      if (compressionMethod === 0) {
-        payload = Buffer.from(compressedSlice);
-      } else if (compressionMethod === 8) {
-        payload = zlib.inflateRawSync(compressedSlice, {
-          maxOutputLength: maxUncompressedBytes,
-        });
-      } else {
-        throw new Error(
-          `Unsupported zip compression method ${compressionMethod} for "${rawName}".`,
+          `Zip entry "${sanitizeLogText(entry.rawName)}" exceeds maximum uncompressed size (${entry.uncompressedSize} bytes).`,
         );
       }
 
-      if (payload.length !== uncompressedSize) {
-        throw new Error(
-          `Uncompressed size mismatch for "${rawName}": expected ${uncompressedSize}, got ${payload.length}.`,
-        );
-      }
-
-      const actualCrc32 = computeCrc32(payload);
-      if (actualCrc32 !== expectedCrc32) {
-        throw new Error(
-          `CRC-32 mismatch for "${rawName}": expected 0x${expectedCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}.`,
-        );
-      }
-
-      extracted = payload;
+      const payload = inflateAndVerifyZipPayload(
+        compressedSlice,
+        entry,
+        maxUncompressedBytes,
+        'zip',
+      );
+      extracted = entry.compressionMethod === 0 ? Buffer.from(payload) : payload;
     }
 
-    cursor = headerEnd;
+    cursor = entry.headerEnd;
+  }
+
+  if (cursor !== cdEnd) {
+    throw new Error('Corrupt zip archive: Central Directory size does not match parsed entries.');
   }
 
   if (extracted === null) {
@@ -720,18 +963,16 @@ export function downloadHttpsBuffer(
   });
 }
 
-function stageBinaryBufferAtomically(payload, outDir, targetInfo) {
-  fs.mkdirSync(outDir, { recursive: true });
+function writeFileAtomically(payload, destPath, mode, { chmodAfterRename = false } = {}) {
+  const dir = path.dirname(destPath);
+  const baseName = path.basename(destPath);
+  fs.mkdirSync(dir, { recursive: true });
 
-  const staleSibling = path.join(outDir, targetInfo.isWindows ? 'tvek' : 'tvek.exe');
-  fs.rmSync(staleSibling, { force: true });
-
-  const destPath = path.join(outDir, targetInfo.binaryName);
-  const tmpName = `.${targetInfo.binaryName}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-  const tmpPath = path.join(outDir, tmpName);
+  const tmpName = `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = path.join(dir, tmpName);
 
   try {
-    const fd = fs.openSync(tmpPath, 'wx', targetInfo.isWindows ? 0o666 : 0o755);
+    const fd = fs.openSync(tmpPath, 'wx', mode);
     try {
       fs.writeFileSync(fd, payload);
       fs.fsyncSync(fd);
@@ -739,14 +980,14 @@ function stageBinaryBufferAtomically(payload, outDir, targetInfo) {
       fs.closeSync(fd);
     }
 
-    if (!targetInfo.isWindows) {
-      fs.chmodSync(tmpPath, 0o755);
+    if (chmodAfterRename) {
+      fs.chmodSync(tmpPath, mode);
     }
 
     fs.renameSync(tmpPath, destPath);
 
-    if (!targetInfo.isWindows) {
-      fs.chmodSync(destPath, 0o755);
+    if (chmodAfterRename) {
+      fs.chmodSync(destPath, mode);
     }
   } catch (err) {
     fs.rmSync(tmpPath, { force: true });
@@ -756,97 +997,204 @@ function stageBinaryBufferAtomically(payload, outDir, targetInfo) {
   return destPath;
 }
 
+function stageBinaryBufferAtomically(payload, outDir, targetInfo) {
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const staleSibling = path.join(outDir, targetInfo.isWindows ? 'tvek' : 'tvek.exe');
+  fs.rmSync(staleSibling, { force: true });
+
+  const destPath = path.join(outDir, targetInfo.binaryName);
+  const mode = targetInfo.isWindows ? 0o666 : 0o755;
+  return writeFileAtomically(payload, destPath, mode, {
+    chmodAfterRename: !targetInfo.isWindows,
+  });
+}
+
+function readLocalBinaryPayload(localBin) {
+  const resolvedLocal = path.resolve(localBin.trim());
+  let fd;
+  try {
+    fd = fs.openSync(resolvedLocal, fs.constants.O_RDONLY);
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'EISDIR') {
+      throw new Error(`TVEK_LOCAL_BIN is not a regular file: "${resolvedLocal}".`, {
+        cause: err,
+      });
+    }
+    throw new Error(`TVEK_LOCAL_BIN does not exist: "${resolvedLocal}".`, {
+      cause: err,
+    });
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`TVEK_LOCAL_BIN is not a regular file: "${resolvedLocal}".`);
+    }
+    if (stat.size === 0 || stat.size > MAX_UNCOMPRESSED_BYTES) {
+      throw new Error(`TVEK_LOCAL_BIN has invalid file size (${stat.size} bytes).`);
+    }
+    const payload = Buffer.allocUnsafe(stat.size);
+    let totalRead = 0;
+    while (totalRead < stat.size) {
+      const bytesRead = fs.readSync(fd, payload, totalRead, stat.size - totalRead, totalRead);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalRead += bytesRead;
+    }
+    if (totalRead !== stat.size) {
+      throw new Error(
+        `TVEK_LOCAL_BIN truncated during read: expected ${stat.size} bytes, got ${totalRead} bytes.`,
+      );
+    }
+    return payload;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer) {
+  if (!Buffer.isBuffer(noticesBytes) || noticesBytes.length === 0) {
+    throw new Error(
+      `Downloaded upstream ${NOTICES_FILENAME} for v${resolvedVer} is empty or invalid.`,
+    );
+  }
+  verifySha256(noticesBytes, noticesSha256);
+  const sumsNoticesSha = sumsMap.get(NOTICES_FILENAME);
+  if (sumsNoticesSha !== undefined && !digestsEqual(sumsNoticesSha, noticesSha256)) {
+    throw new Error(
+      `SHA256SUMS digest drift for "${NOTICES_FILENAME}" (v${resolvedVer}): SHA256SUMS lists ${sumsNoticesSha}, expected pinned ${noticesSha256}.`,
+    );
+  }
+}
+
+function assertPinnedVersionMatches(resolvedVer, pinnedVersion) {
+  if (resolvedVer !== pinnedVersion) {
+    throw new Error(
+      `Requested tvek version "${resolvedVer}" does not match package.json tvekVersion "${pinnedVersion}": no pinned digest; bump pins or use TVEK_LOCAL_BIN.`,
+    );
+  }
+}
+
 export async function fetchOrStageBinary({
   target,
   version,
+  envVersion = process.env.TVEK_VERSION,
   outDir = path.join(REPO_ROOT, 'bundled', 'bin'),
+  noticesPath,
+  requireNotices = false,
+  packageJsonPath = path.join(REPO_ROOT, 'package.json'),
   localBin = process.env.TVEK_LOCAL_BIN,
   downloadFn = downloadHttpsBuffer,
 } = {}) {
   const targetInfo = resolveTarget(target);
+  const resolvedOutDir = path.resolve(outDir);
+  const resolvedNoticesPath = noticesPath
+    ? path.resolve(noticesPath)
+    : path.join(path.dirname(resolvedOutDir), NOTICES_FILENAME);
 
   if (typeof localBin === 'string' && localBin.trim() !== '') {
-    const resolvedLocal = path.resolve(localBin.trim());
-    let fd;
-    try {
-      fd = fs.openSync(resolvedLocal, fs.constants.O_RDONLY);
-    } catch (err) {
-      if (err && typeof err === 'object' && 'code' in err && err.code === 'EISDIR') {
-        throw new Error(`TVEK_LOCAL_BIN is not a regular file: "${resolvedLocal}".`, {
-          cause: err,
-        });
-      }
-      throw new Error(`TVEK_LOCAL_BIN does not exist: "${resolvedLocal}".`, {
-        cause: err,
-      });
+    const payload = readLocalBinaryPayload(localBin);
+    if (!requireNotices) {
+      const destPath = stageBinaryBufferAtomically(payload, resolvedOutDir, targetInfo);
+      return {
+        destPath,
+        target: targetInfo.target,
+        version: 'local',
+        source: 'local',
+      };
     }
-    let payload;
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile()) {
-        throw new Error(`TVEK_LOCAL_BIN is not a regular file: "${resolvedLocal}".`);
-      }
-      if (stat.size === 0 || stat.size > MAX_UNCOMPRESSED_BYTES) {
-        throw new Error(`TVEK_LOCAL_BIN has invalid file size (${stat.size} bytes).`);
-      }
-      payload = Buffer.allocUnsafe(stat.size);
-      let totalRead = 0;
-      while (totalRead < stat.size) {
-        const bytesRead = fs.readSync(fd, payload, totalRead, stat.size - totalRead, totalRead);
-        if (bytesRead === 0) {
-          break;
-        }
-        totalRead += bytesRead;
-      }
-      if (totalRead !== stat.size) {
-        throw new Error(
-          `TVEK_LOCAL_BIN truncated during read: expected ${stat.size} bytes, got ${totalRead} bytes.`,
-        );
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-    const destPath = stageBinaryBufferAtomically(payload, outDir, targetInfo);
+
+    const { pinnedVersion, noticesSha256 } = loadPackagePins(packageJsonPath, {
+      requireNotices: true,
+    });
+    const resolvedVer = resolveVersion({ cliVersion: version, envVersion, packageJsonPath });
+    assertPinnedVersionMatches(resolvedVer, pinnedVersion);
+
+    const baseUrl = `https://github.com/${UPSTREAM_REPO}/releases/download/v${resolvedVer}`;
+    const [sumsBytes, noticesBytes] = await Promise.all([
+      downloadFn(`${baseUrl}/SHA256SUMS`),
+      downloadFn(`${baseUrl}/${NOTICES_FILENAME}`),
+    ]);
+    const sumsMap = parseSha256Sums(sumsBytes.toString('utf8'));
+    verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer);
+
+    const destPath = stageBinaryBufferAtomically(payload, resolvedOutDir, targetInfo);
+    writeFileAtomically(noticesBytes, resolvedNoticesPath, 0o644);
     return {
       destPath,
       target: targetInfo.target,
       version: 'local',
       source: 'local',
+      noticesPath: resolvedNoticesPath,
+      noticesSha256,
     };
   }
 
-  const resolvedVer = resolveVersion({ cliVersion: version });
-  const baseUrl = `https://github.com/Xpt0xZv/tvek/releases/download/v${resolvedVer}`;
+  // (1) Load and validate ENTIRE tvekSha256 map + tvekVersion + tvekNoticesSha256 before any network call
+  const { pinnedVersion, sha256Map, noticesSha256 } = loadPackagePins(packageJsonPath, {
+    requireNotices,
+  });
+
+  // (2) Reject any version override not matching pkg.tvekVersion before any network call
+  const resolvedVer = resolveVersion({ cliVersion: version, envVersion, packageJsonPath });
+  assertPinnedVersionMatches(resolvedVer, pinnedVersion);
+
+  const pinnedArchiveSha256 = sha256Map[targetInfo.target];
+  const shouldFetchNotices = Boolean(requireNotices) || noticesSha256 !== null;
+
+  // (3) Download SHA256SUMS, target archive, and optionally THIRD-PARTY-NOTICES.txt
+  const baseUrl = `https://github.com/${UPSTREAM_REPO}/releases/download/v${resolvedVer}`;
   const sumsUrl = `${baseUrl}/SHA256SUMS`;
   const archiveUrl = `${baseUrl}/${targetInfo.archive}`;
 
-  const [sumsBytes, archiveBytes] = await Promise.all([
+  const [sumsBytes, archiveBytes, noticesBytes] = await Promise.all([
     downloadFn(sumsUrl),
     downloadFn(archiveUrl),
+    shouldFetchNotices ? downloadFn(`${baseUrl}/${NOTICES_FILENAME}`) : Promise.resolve(null),
   ]);
 
+  // (4) Verify archive digest against pinned tvekSha256[target] using timingSafeEqual
+  verifySha256(archiveBytes, pinnedArchiveSha256);
+
+  // (5) Verify SHA256SUMS entry exists and equals pin (fail closed on drift)
   const sumsMap = parseSha256Sums(sumsBytes.toString('utf8'));
-  const expectedSha256 = sumsMap.get(targetInfo.archive);
-  if (!expectedSha256) {
+  const sumsArchiveSha256 = sumsMap.get(targetInfo.archive);
+  if (!sumsArchiveSha256) {
     throw new Error(
       `Archive "${targetInfo.archive}" was not listed in SHA256SUMS for v${resolvedVer}.`,
     );
   }
+  if (!digestsEqual(sumsArchiveSha256, pinnedArchiveSha256)) {
+    throw new Error(
+      `SHA256SUMS digest drift for "${targetInfo.archive}" (v${resolvedVer}): SHA256SUMS lists ${sumsArchiveSha256}, expected pinned ${pinnedArchiveSha256}.`,
+    );
+  }
 
-  verifySha256(archiveBytes, expectedSha256);
+  if (shouldFetchNotices) {
+    verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer);
+  }
 
+  // (6) Only then extract in memory and atomically stage outputs
   const binaryBytes =
     targetInfo.format === 'zip'
       ? extractZipEntry(archiveBytes, targetInfo.entry)
       : extractTarGzEntry(archiveBytes, targetInfo.entry);
 
-  const destPath = stageBinaryBufferAtomically(binaryBytes, outDir, targetInfo);
+  const destPath = stageBinaryBufferAtomically(binaryBytes, resolvedOutDir, targetInfo);
+  if (shouldFetchNotices) {
+    writeFileAtomically(noticesBytes, resolvedNoticesPath, 0o644);
+  }
+
   return {
     destPath,
     target: targetInfo.target,
     version: resolvedVer,
-    sha256: expectedSha256,
+    sha256: pinnedArchiveSha256,
     source: 'release',
+    ...(shouldFetchNotices
+      ? { noticesPath: resolvedNoticesPath, noticesSha256 }
+      : {}),
   };
 }
 
@@ -854,6 +1202,7 @@ function parseCliArgs(argv) {
   let target;
   let version;
   let outDir;
+  let requireNotices = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -878,6 +1227,8 @@ function parseCliArgs(argv) {
       }
     } else if (arg.startsWith('--out-dir=')) {
       outDir = arg.slice('--out-dir='.length);
+    } else if (arg === '--require-notices') {
+      requireNotices = true;
     } else {
       throw new Error(`Unknown CLI argument: "${arg}".`);
     }
@@ -887,11 +1238,12 @@ function parseCliArgs(argv) {
     target,
     version,
     outDir: outDir ? path.resolve(outDir) : undefined,
+    requireNotices,
   };
 }
 
 export function sanitizeLogText(value) {
-  const crlfFree = String(value).replace(/\r/g, ' ').replace(/\n/g, ' ');
+  const crlfFree = String(value).replace(/[\r\n]/g, ' ');
   let cleanStart = 0;
   let parts = null;
 
@@ -938,7 +1290,10 @@ if (isMainModule) {
       `Staged tvek (${safeVersion}, target=${safeTarget}, source=${safeSource}) -> ${safeDestPath}`,
     );
   } catch (err) {
-    const message = sanitizeLogText(err instanceof Error ? err.message : String(err));
+    const message = sanitizeLogText(err instanceof Error ? err.message : String(err)).replace(
+      /[\r\n]/g,
+      ' ',
+    );
     console.error(`[fetch-binary] ERROR: ${message}`);
     process.exitCode = 1;
   }

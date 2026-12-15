@@ -62,7 +62,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'npm'
 
       - name: Install dependencies deterministically
         shell: bash
@@ -86,35 +85,10 @@ jobs:
           mkdir -p dist-vsix
           pkg_version="$(node -p "require('./package.json').version")"
           vsix_file="dist-vsix/tvek-vscode-${TARGET}-${pkg_version}.vsix"
-          node scripts/fetch-binary.mjs --target "$TARGET"
-          npx --no-install vsce package --no-dependencies --skip-license --target "$TARGET" -o "$vsix_file"
+          node scripts/fetch-binary.mjs --target "$TARGET" --require-notices
+          npx --no-install vsce package --no-dependencies --target "$TARGET" -o "$vsix_file"
           test -s "$vsix_file"
-          VSIX_CHECK_PATH="$vsix_file" TARGET_CHECK="$TARGET" node -e '
-            const yauzl = require("yauzl");
-            const vsixPath = process.env.VSIX_CHECK_PATH;
-            const target = process.env.TARGET_CHECK;
-            const expectedBin = target.startsWith("win32-")
-              ? "extension/bundled/bin/tvek.exe"
-              : "extension/bundled/bin/tvek";
-            yauzl.open(vsixPath, { lazyEntries: true }, (err, zip) => {
-              if (err) throw err;
-              const entries = new Set();
-              zip.readEntry();
-              zip.on("entry", (entry) => {
-                entries.add(entry.fileName);
-                zip.readEntry();
-              });
-              zip.on("end", () => {
-                for (const req of ["extension/dist/extension.js", "extension/package.json", expectedBin]) {
-                  if (!entries.has(req)) {
-                    console.error("Missing required VSIX entry:", req);
-                    process.exit(1);
-                  }
-                }
-                console.log("Verified target VSIX (" + entries.size + " entries): " + vsixPath);
-              });
-            });
-          '
+          node scripts/verify-vsix.mjs --vsix "$vsix_file" --target "$TARGET" --release
 
       - name: Upload target VSIX artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -130,6 +104,7 @@ jobs:
       - package
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -196,18 +171,104 @@ jobs:
           if [[ "$TAG_NAME" == *-* ]]; then
             prerelease_args=(--prerelease)
           fi
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" release-assets/*.vsix release-assets/SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
+          shopt -s nullglob
+          vsix_files=( release-assets/*.vsix )
+          if [ "${#vsix_files[@]}" -ne 7 ] || [ ! -s release-assets/SHA256SUMS ]; then
+            echo "::error::Expected 7 .vsix artifacts and SHA256SUMS in release-assets/."
+            exit 1
+          fi
+          local_assets=( "${vsix_files[@]}" release-assets/SHA256SUMS )
+          declare -A local_by_name=()
+          for asset_path in "${local_assets[@]}"; do
+            local_by_name["$(basename "$asset_path")"]="$asset_path"
+          done
+
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP}/gh-release.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          view_err_file="${tmp_dir}/view.err"
+
+          release_json=""
+          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets 2>"$view_err_file")"; then
+            release_exists=true
           else
-            gh release create "$TAG_NAME" release-assets/*.vsix release-assets/SHA256SUMS \
+            view_err="$(cat "$view_err_file")"
+            if printf '%s' "$view_err" | grep -qi 'release not found'; then
+              release_exists=false
+            else
+              echo "::error::Failed to inspect release ${TAG_NAME}: ${view_err}"
+              exit 1
+            fi
+          fi
+
+          if [ "$release_exists" = true ]; then
+            is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release ${TAG_NAME} already exists and is already published (isDraft=${is_draft})."
+              exit 1
+            fi
+            mapfile -t remote_names < <(printf '%s' "$release_json" | jq -r '(.assets // []) | .[].name')
+            declare -A remote_verified=()
+            for remote_name in "${remote_names[@]}"; do
+              if [[ ! "$remote_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::Unsafe remote asset name on draft release: ${remote_name}"
+                exit 1
+              fi
+              if [ -z "${local_by_name[$remote_name]+x}" ]; then
+                echo "::error::Unexpected remote asset on draft release ${TAG_NAME}: ${remote_name}"
+                exit 1
+              fi
+              if [ "$remote_name" = "SHA256SUMS" ]; then
+                expected_sha="$(sha256sum release-assets/SHA256SUMS | awk '{print $1}')"
+              else
+                expected_sha="$(awk -v f="$remote_name" '$2 == f { print $1; exit }' release-assets/SHA256SUMS)"
+              fi
+              if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::Could not determine expected SHA-256 from SHA256SUMS for ${remote_name}"
+                exit 1
+              fi
+              asset_dl_dir="${tmp_dir}/dl"
+              rm -rf "$asset_dl_dir"
+              mkdir -p "$asset_dl_dir"
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "$remote_name" \
+                --dir "$asset_dl_dir"
+              if [ ! -f "${asset_dl_dir}/${remote_name}" ]; then
+                echo "::error::Failed to download existing draft asset ${remote_name} for verification."
+                exit 1
+              fi
+              remote_sha="$(sha256sum "${asset_dl_dir}/${remote_name}" | awk '{print $1}')"
+              if [ "$remote_sha" != "$expected_sha" ]; then
+                echo "::error::Existing draft asset ${remote_name} SHA-256 (${remote_sha}) differs from local SHA256SUMS (${expected_sha})."
+                exit 1
+              fi
+              echo "Verified existing draft asset ${remote_name} (${remote_sha}); skipping upload."
+              remote_verified["$remote_name"]=1
+            done
+            missing_assets=()
+            for asset_path in "${local_assets[@]}"; do
+              asset_name="$(basename "$asset_path")"
+              if [ -z "${remote_verified[$asset_name]+x}" ]; then
+                missing_assets+=( "$asset_path" )
+              fi
+            done
+            if [ "${#missing_assets[@]}" -gt 0 ]; then
+              gh release upload "$TAG_NAME" "${missing_assets[@]}" \
+                --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$TAG_NAME" "${local_assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$TAG_NAME" \
               --verify-tag \
               --generate-notes \
+              --draft \
               "${prerelease_args[@]}"
           fi
+
+          gh release edit "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false
 
   publish-marketplaces:
     name: Publish to Marketplaces
@@ -232,7 +293,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'npm'
 
       - name: Install pinned CLI tools without lifecycle scripts
         shell: bash
