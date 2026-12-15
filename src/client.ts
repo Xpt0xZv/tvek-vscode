@@ -19,13 +19,19 @@ import {
   buildServerArgs,
   resolveBinary,
 } from './binary.js';
-import { resolveConfig } from './config.js';
+import {
+  resolveConfig,
+  shouldReconcile,
+  type ReconcileStateSnapshot,
+} from './config.js';
+import { filterLspWorkspaceEdit, filterTextEditEntries } from './edits.js';
 import { ReloadCoordinator } from './mutex.js';
 import type { LanguageStatusPresenter } from './status.js';
 import type {
   BinarySnapshot,
   ClientLifecycleState,
   ExtensionSnapshot,
+  FixAllResult,
   ResolvedConfig,
   SettingInspector,
   TraceLevel,
@@ -71,6 +77,27 @@ function getWorkspaceFolderPaths(): string[] {
     .map((f) => f.uri.fsPath);
 }
 
+function filterVscodeWorkspaceEdit(
+  edit: vscode.WorkspaceEdit,
+  targetUri: vscode.Uri | string,
+): vscode.WorkspaceEdit | undefined {
+  const targetUriStr =
+    typeof targetUri === 'string' ? targetUri : targetUri.toString();
+  const matchingEntries = filterTextEditEntries(
+    edit.entries(),
+    (uri) => uri.toString(),
+    targetUriStr,
+  );
+  if (matchingEntries.length === 0) {
+    return undefined;
+  }
+  const filtered = new vscode.WorkspaceEdit();
+  for (const [uri, edits] of matchingEntries) {
+    filtered.set(uri, edits);
+  }
+  return filtered;
+}
+
 export class TvekClientManager {
   private readonly extensionPath: string;
   private readonly outputChannel: vscode.LogOutputChannel;
@@ -80,6 +107,7 @@ export class TvekClientManager {
   private client: LanguageClient | null = null;
   private state: ClientLifecycleState = 'idle';
   private activeConfig: ResolvedConfig;
+  private lastReconcileSnapshot: ReconcileStateSnapshot | null = null;
   private activeBinary: BinarySnapshot | null = null;
   private lastError: string | null = null;
   private restartGeneration = 0;
@@ -116,40 +144,42 @@ export class TvekClientManager {
 
   public async startInitial(): Promise<void> {
     await this.coordinator.runImmediate(async () => {
-      await this.reconcileInternal('initial activation');
+      await this.reconcileInternal('initial activation', true);
     });
   }
 
   public scheduleConfigReload(): void {
     void this.coordinator.scheduleDebounced(async () => {
-      await this.reconcileInternal('configuration change');
+      await this.reconcileInternal('configuration change', false);
     });
   }
 
   public async onWorkspaceTrustGranted(): Promise<void> {
     await this.coordinator.runImmediate(async () => {
-      await this.reconcileInternal('workspace trust granted');
+      await this.reconcileInternal('workspace trust granted', true);
     });
   }
 
   public async restart(): Promise<void> {
     await this.coordinator.runImmediate(async () => {
       this.crashTimestamps = [];
-      await this.reconcileInternal('manual restart');
+      await this.reconcileInternal('manual restart', true);
     });
   }
 
-  public async fixAllInDocument(document: vscode.TextDocument): Promise<boolean> {
+  public async fixAllInDocument(
+    document: vscode.TextDocument,
+  ): Promise<FixAllResult> {
     if (
       (document.languageId !== 'json' && document.languageId !== 'jsonc') ||
       (document.uri.scheme !== 'file' && document.uri.scheme !== 'untitled')
     ) {
-      return false;
+      return { applied: false, reason: 'unsupportedDocument' };
     }
 
     const client = this.client;
     if (!client || !client.isRunning()) {
-      return false;
+      return { applied: false, reason: 'serverNotRunning' };
     }
 
     const lastLine = Math.max(0, document.lineCount - 1);
@@ -174,17 +204,25 @@ export class TvekClientManager {
 
     const actions = await client.sendRequest(CodeActionRequest.type, params);
     if (!actions || actions.length === 0) {
-      return false;
+      return { applied: false, reason: 'noFixes' };
     }
 
+    const targetLspUri = params.textDocument.uri;
     let appliedAny = false;
     for (const item of actions) {
-      // Strictly apply WorkspaceEdits only; never invoke server-supplied Commands.
+      // Strictly apply text edits for the target document only; never invoke server-supplied Commands.
       if (CodeAction.is(item) && item.edit !== undefined) {
+        const filteredLspEdit = filterLspWorkspaceEdit(item.edit, targetLspUri);
+        if (!filteredLspEdit) {
+          continue;
+        }
         const workspaceEdit =
-          await client.protocol2CodeConverter.asWorkspaceEdit(item.edit);
-        if (workspaceEdit) {
-          const ok = await vscode.workspace.applyEdit(workspaceEdit);
+          await client.protocol2CodeConverter.asWorkspaceEdit(filteredLspEdit);
+        const safeEdit = workspaceEdit
+          ? filterVscodeWorkspaceEdit(workspaceEdit, document.uri)
+          : undefined;
+        if (safeEdit) {
+          const ok = await vscode.workspace.applyEdit(safeEdit);
           if (ok) {
             appliedAny = true;
           }
@@ -192,7 +230,9 @@ export class TvekClientManager {
       }
     }
 
-    return appliedAny;
+    return appliedAny
+      ? { applied: true }
+      : { applied: false, reason: 'noFixes' };
   }
 
   public async dispose(): Promise<void> {
@@ -200,19 +240,38 @@ export class TvekClientManager {
       await this.stopActiveClientInternal();
       this.state = 'idle';
       this.activeBinary = null;
+      this.lastReconcileSnapshot = null;
     });
     this.statusPresenter.dispose();
     this.outputChannel.dispose();
   }
 
-  private async reconcileInternal(reason: string): Promise<void> {
+  private async reconcileInternal(
+    reason: string,
+    force = false,
+  ): Promise<void> {
     if (this.coordinator.isDisposed) {
       return;
     }
 
     const isTrusted = vscode.workspace.isTrusted;
     const nextConfig = readCurrentConfig(isTrusted);
+    const workspaceRoots = getWorkspaceFolderPaths();
+    const nextSnapshot: ReconcileStateSnapshot = {
+      config: nextConfig,
+      isTrusted,
+      workspaceRoots,
+    };
+
+    if (!shouldReconcile(this.lastReconcileSnapshot, nextSnapshot, force)) {
+      this.logInfo(
+        `Skipping tvek server reconcile (${reason}): effective configuration, trust, and workspace roots unchanged.`,
+      );
+      return;
+    }
+
     this.activeConfig = nextConfig;
+    this.lastReconcileSnapshot = nextSnapshot;
 
     this.logInfo(`Reconciling tvek language server (${reason}, trusted=${isTrusted}).`);
 
@@ -238,7 +297,7 @@ export class TvekClientManager {
           platform: process.platform,
           env: process.env,
           extensionPath: this.extensionPath,
-          workspaceFolders: getWorkspaceFolderPaths(),
+          workspaceFolders: workspaceRoots,
           isTrusted,
           execPath: process.execPath,
         },
@@ -254,6 +313,10 @@ export class TvekClientManager {
           : 'error';
       this.publishStatus();
       this.logError(message);
+      return;
+    }
+
+    if (this.coordinator.isDisposed) {
       return;
     }
 
@@ -273,6 +336,7 @@ export class TvekClientManager {
     };
 
     let hasStarted = false;
+    const codeActionOrigins = new WeakMap<vscode.CodeAction, string>();
     const clientOptions: LanguageClientOptions = {
       documentSelector: TVEK_LSP_DOCUMENT_SELECTOR,
       outputChannel: this.outputChannel,
@@ -288,16 +352,39 @@ export class TvekClientManager {
           if (!items) {
             return items;
           }
+          const originUri = document.uri.toString();
           const sanitized: vscode.CodeAction[] = [];
           for (const item of items) {
             if (item instanceof vscode.CodeAction) {
               item.command = undefined;
-              if (item.edit !== undefined) {
+              const filteredEdit =
+                item.edit !== undefined
+                  ? filterVscodeWorkspaceEdit(item.edit, originUri)
+                  : undefined;
+              item.edit = filteredEdit;
+              if (filteredEdit !== undefined) {
+                codeActionOrigins.set(item, originUri);
                 sanitized.push(item);
               }
             }
           }
           return sanitized;
+        },
+        resolveCodeAction: async (item, token, next) => {
+          const originUri = codeActionOrigins.get(item);
+          const resolved = await next(item, token);
+          if (!resolved) {
+            return resolved;
+          }
+          resolved.command = undefined;
+          if (resolved.edit !== undefined) {
+            const targetUri = originUri ?? codeActionOrigins.get(resolved);
+            resolved.edit =
+              targetUri !== undefined
+                ? filterVscodeWorkspaceEdit(resolved.edit, targetUri)
+                : undefined;
+          }
+          return resolved;
         },
       },
     };

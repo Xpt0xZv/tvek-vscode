@@ -6,6 +6,8 @@ import {
   clampInt,
   configsEqual,
   resolveConfig,
+  shouldReconcile,
+  type ReconcileStateSnapshot,
 } from '../../src/config.js';
 import {
   DEFAULT_LINE_WIDTH,
@@ -301,6 +303,143 @@ describe('config resolution & Workspace Trust filtering', () => {
         initOptions: { ...base.initOptions, maxSize: 2048 },
       }),
       false,
+    );
+    assert.equal(
+      configsEqual(base, {
+        ...base,
+        initOptions: { ...base.initOptions, sortKeys: true },
+      }),
+      false,
+    );
+    assert.equal(
+      configsEqual(base, {
+        ...base,
+        initOptions: { ...base.initOptions, minify: true },
+      }),
+      false,
+    );
+    assert.equal(
+      configsEqual(base, {
+        ...base,
+        initOptions: { ...base.initOptions, allowComments: false },
+      }),
+      false,
+    );
+    assert.equal(
+      configsEqual(base, {
+        ...base,
+        initOptions: { ...base.initOptions, strict: true },
+      }),
+      false,
+    );
+    assert.equal(
+      configsEqual(base, {
+        ...base,
+        initOptions: { ...base.initOptions, structural: true },
+      }),
+      false,
+    );
+    assert.equal(
+      configsEqual(base, {
+        ...base,
+        initOptions: { ...base.initOptions, lineWidth: 100 },
+      }),
+      false,
+    );
+  });
+
+  it('decides reconcile necessity accurately via shouldReconcile', () => {
+    const baseConfig = resolveConfig(makeInspector({}), true);
+    const prev: ReconcileStateSnapshot = {
+      config: baseConfig,
+      isTrusted: true,
+      workspaceRoots: ['/work/a', '/work/b'],
+    };
+
+    // Initial reconcile (prev === null) always runs
+    assert.equal(shouldReconcile(null, prev), true);
+
+    // Unchanged effective config, trust, and workspace roots -> skip
+    const identical: ReconcileStateSnapshot = {
+      config: resolveConfig(makeInspector({}), true),
+      isTrusted: true,
+      workspaceRoots: ['/work/a', '/work/b'],
+    };
+    assert.equal(shouldReconcile(prev, identical), false);
+
+    // Cosmetic/clamped/untrusted raw setting changes that resolve to the same effective config -> skip
+    const untrustedPrev: ReconcileStateSnapshot = {
+      config: resolveConfig(
+        makeInspector({
+          path: { workspaceValue: '/evil/tvek' },
+          lineWidth: { globalValue: 80 },
+        }),
+        false,
+      ),
+      isTrusted: false,
+      workspaceRoots: ['/work/a'],
+    };
+    const untrustedNext: ReconcileStateSnapshot = {
+      config: resolveConfig(
+        makeInspector({
+          path: { globalValue: '   ', workspaceValue: '/other-evil/tvek' },
+          sortKeys: { workspaceValue: true },
+          lineWidth: { globalValue: 80.9 },
+        }),
+        false,
+      ),
+      isTrusted: false,
+      workspaceRoots: ['/work/a'],
+    };
+    assert.equal(shouldReconcile(untrustedPrev, untrustedNext), false);
+
+    // Forced reconcile (manual restart / trust grant) runs even when equal
+    assert.equal(shouldReconcile(prev, identical, true), true);
+
+    // Trust change (false -> true and true -> false) triggers reconcile
+    assert.equal(
+      shouldReconcile(prev, { ...identical, isTrusted: false }),
+      true,
+    );
+    assert.equal(
+      shouldReconcile(untrustedPrev, { ...untrustedPrev, isTrusted: true }),
+      true,
+    );
+
+    // Workspace root addition, removal, or reordering triggers reconcile
+    assert.equal(
+      shouldReconcile(prev, { ...identical, workspaceRoots: ['/work/a'] }),
+      true,
+    );
+    assert.equal(
+      shouldReconcile(prev, {
+        ...identical,
+        workspaceRoots: ['/work/a', '/work/b', '/work/c'],
+      }),
+      true,
+    );
+    assert.equal(
+      shouldReconcile(prev, {
+        ...identical,
+        workspaceRoots: ['/work/b', '/work/a'],
+      }),
+      true,
+    );
+    assert.equal(
+      shouldReconcile(
+        { ...identical, workspaceRoots: [] },
+        { ...identical, workspaceRoots: [''] },
+      ),
+      true,
+    );
+
+    // Any effective config change triggers reconcile
+    assert.equal(
+      shouldReconcile(prev, {
+        ...identical,
+        config: { ...baseConfig, initOptions: { ...baseConfig.initOptions, sortKeys: true } },
+      }),
+      true,
     );
   });
 });

@@ -384,36 +384,88 @@ suite('tvek-vscode E2E Extension Host Suite', () => {
       process.env.TVEK_E2E_REPO_ROOT ?? path.resolve(__dirname, '..', '..', '..');
     const mockPath = path.join(repoRoot, 'test', 'fixtures', 'mock-tvek-lsp.mjs');
     const cfg = vscode.workspace.getConfiguration('tvek');
-    await cfg.update('path', mockPath, vscode.ConfigurationTarget.Global);
+    const prevGlobalPath = cfg.inspect<string | null>('path')?.globalValue;
+    try {
+      await cfg.update('path', mockPath, vscode.ConfigurationTarget.Global);
+      await vscode.commands.executeCommand('tvek.restartServer');
+      const snap = await api.waitForIdle();
+      assert.equal(snap.state, 'running', snap.lastError ?? 'mock server not running');
+
+      const fileUri = vscode.Uri.file(path.join(workspaceDir, 'sanitizer-probe.json'));
+      fs.writeFileSync(fileUri.fsPath, '{"__tvek_sanitizer_probe__": true}\n', 'utf8');
+      createdFiles.push(fileUri);
+      const doc = await vscode.workspace.openTextDocument(fileUri);
+      await vscode.window.showTextDocument(doc);
+
+      const range = new vscode.Range(
+        new vscode.Position(0, 0),
+        doc.lineAt(doc.lineCount - 1).range.end,
+      );
+      const results =
+        (await vscode.commands.executeCommand<(vscode.CodeAction | vscode.Command)[]>(
+          'vscode.executeCodeActionProvider',
+          fileUri,
+          range,
+        )) ?? [];
+      const probes = results.filter((a) => a.title.startsWith('tvek-probe:'));
+
+      assert.deepEqual(
+        probes.map((a) => a.title),
+        ['tvek-probe: edit+command'],
+        `Only the edit-bearing action may survive, got: ${JSON.stringify(probes.map((a) => a.title))}`,
+      );
+      const kept = probes[0] as vscode.CodeAction;
+      assert.equal(kept.command, undefined, 'server-supplied command must be stripped');
+      assert.ok(kept.edit !== undefined, 'WorkspaceEdit must be preserved');
+    } finally {
+      await cfg.update('path', prevGlobalPath, vscode.ConfigurationTarget.Global);
+      await vscode.commands.executeCommand('tvek.restartServer');
+      await api.waitForIdle();
+    }
+  });
+
+  test('7. skips restart on unchanged effective config and restarts on manual tvek.restartServer', async () => {
+    const before = await api.waitForIdle();
+    assert.equal(before.state, 'running');
+    const beforeGen = before.restartGeneration;
+
+    const cfg = vscode.workspace.getConfiguration('tvek');
+    // Setting lineWidth to 80.4 clamps to 80 (unchanged effective config) -> must NOT restart
+    await cfg.update('lineWidth', 80.4, vscode.ConfigurationTarget.Global);
+    const afterNoOp = await api.waitForIdle();
+    assert.equal(afterNoOp.restartGeneration, beforeGen);
+
+    // Manual restart command forces reconcile even when config/trust/roots are unchanged
     await vscode.commands.executeCommand('tvek.restartServer');
-    const snap = await api.waitForIdle();
-    assert.equal(snap.state, 'running', snap.lastError ?? 'mock server not running');
+    const afterManual = await api.waitForIdle();
+    assert.ok(afterManual.restartGeneration > beforeGen);
+  });
 
-    const fileUri = vscode.Uri.file(path.join(workspaceDir, 'sanitizer-probe.json'));
-    fs.writeFileSync(fileUri.fsPath, '{"__tvek_sanitizer_probe__": true}\n', 'utf8');
-    createdFiles.push(fileUri);
-    const doc = await vscode.workspace.openTextDocument(fileUri);
-    await vscode.window.showTextDocument(doc);
+  test('8. tvek.fixAll returns false across noEditor, unsupportedDocument, noFixes, and serverNotRunning', async () => {
+    // noEditor
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
 
-    const range = new vscode.Range(
-      new vscode.Position(0, 0),
-      doc.lineAt(doc.lineCount - 1).range.end,
-    );
-    const results =
-      (await vscode.commands.executeCommand<(vscode.CodeAction | vscode.Command)[]>(
-        'vscode.executeCodeActionProvider',
-        fileUri,
-        range,
-      )) ?? [];
-    const probes = results.filter((a) => a.title.startsWith('tvek-probe:'));
+    // unsupportedDocument (plaintext)
+    const plainDoc = await vscode.workspace.openTextDocument({
+      language: 'plaintext',
+      content: 'hello\n',
+    });
+    await vscode.window.showTextDocument(plainDoc);
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
 
-    assert.deepEqual(
-      probes.map((a) => a.title),
-      ['tvek-probe: edit+command'],
-      `Only the edit-bearing action may survive, got: ${JSON.stringify(probes.map((a) => a.title))}`,
-    );
-    const kept = probes[0] as vscode.CodeAction;
-    assert.equal(kept.command, undefined, 'server-supplied command must be stripped');
-    assert.ok(kept.edit !== undefined, 'WorkspaceEdit must be preserved');
+    // noFixes (valid JSON)
+    const validDoc = await vscode.workspace.openTextDocument({
+      language: 'json',
+      content: '{"ok": true}\n',
+    });
+    await vscode.window.showTextDocument(validDoc);
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
+
+    // serverNotRunning
+    const cfg = vscode.workspace.getConfiguration('tvek');
+    await cfg.update('enable', false, vscode.ConfigurationTarget.Global);
+    await api.waitForIdle();
+    assert.equal(await vscode.commands.executeCommand<boolean>('tvek.fixAll'), false);
   });
 });
