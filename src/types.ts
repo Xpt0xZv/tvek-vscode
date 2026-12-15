@@ -87,6 +87,15 @@ export interface ExtensionSnapshot {
   readonly restartGeneration: number;
 }
 
+export type FixAllNoOpReason =
+  | 'unsupportedDocument'
+  | 'serverNotRunning'
+  | 'noFixes';
+
+export type FixAllResult =
+  | { readonly applied: true }
+  | { readonly applied: false; readonly reason: FixAllNoOpReason };
+
 export interface TvekExtensionApi {
   getSnapshot(): ExtensionSnapshot;
   waitForIdle(): Promise<ExtensionSnapshot>;

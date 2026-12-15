@@ -7,9 +7,9 @@ import type { TvekExtensionApi } from './types.js';
 
 let activeManager: TvekClientManager | null = null;
 
-export async function activate(
+export function activate(
   context: vscode.ExtensionContext,
-): Promise<TvekExtensionApi> {
+): TvekExtensionApi {
   const outputChannel = vscode.window.createOutputChannel('tvek', {
     log: true,
   });
@@ -37,11 +37,17 @@ export async function activate(
     }),
   );
 
-  await manager.startInitial();
+  const initialStart = manager.startInitial().catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    outputChannel.error(`Unexpected error during tvek startup: ${message}`);
+  });
 
   return {
     getSnapshot: () => manager.getSnapshot(),
-    waitForIdle: () => manager.waitForIdle(),
+    waitForIdle: async () => {
+      await initialStart;
+      return manager.waitForIdle();
+    },
   };
 }
 
