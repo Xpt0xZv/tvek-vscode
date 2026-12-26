@@ -206,3 +206,46 @@ export function configsEqual(a: ResolvedConfig, b: ResolvedConfig): boolean {
     a.initOptions.maxSize === b.initOptions.maxSize
   );
 }
+
+export interface ReconcileStateSnapshot {
+  readonly config: ResolvedConfig;
+  readonly isTrusted: boolean;
+  readonly workspaceRoots: readonly string[];
+}
+
+function stringArraysEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns `true` when the client manager must run a reconcile/restart cycle.
+ * Skips redundant config/folder reloads when effective config, Workspace Trust,
+ * and workspace roots are all unchanged.
+ */
+export function shouldReconcile(
+  prev: ReconcileStateSnapshot | null,
+  next: ReconcileStateSnapshot,
+  force = false,
+): boolean {
+  if (force || prev === null) {
+    return true;
+  }
+  if (prev.isTrusted !== next.isTrusted) {
+    return true;
+  }
+  if (!stringArraysEqual(prev.workspaceRoots, next.workspaceRoots)) {
+    return true;
+  }
+  return !configsEqual(prev.config, next.config);
+}
