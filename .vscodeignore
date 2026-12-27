@@ -2,6 +2,7 @@
 !dist/**
 !bundled/bin/**
 !bundled/THIRD-PARTY-NOTICES.txt
+!images/icon.png
 !package.json
 !README.md
 !CHANGELOG.md

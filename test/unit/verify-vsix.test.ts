@@ -206,7 +206,7 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       assert.equal(relRes.release, true);
     }
 
-    // Case-insensitive README.md / CHANGELOG.md / LICENSE* allowed
+      // Case-insensitive README.md / CHANGELOG.md / LICENSE* allowed
     const upperRes = mod.verifyVsixEntries(
       [
         '[Content_Types].xml',
@@ -221,6 +221,37 @@ describe('verify-vsix strict allowlist & zip parser', () => {
       { target: 'linux-x64', release: false },
     );
     assert.equal(upperRes.entryCount, 8);
+
+    // extension/images/ directory and exact extension/images/icon.png are allowed
+    const withIconRes = mod.verifyVsixEntries(
+      [
+        ...baseAllowedEntries('tvek', { withNotices: true }),
+        'extension/images/',
+        'extension/images/icon.png',
+      ],
+      { target: 'linux-x64', release: true },
+    );
+    assert.ok(withIconRes.entries.includes('extension/images/icon.png'));
+  });
+
+  it('rejects non-icon image entries and disallowed images subdirectories', async () => {
+    const mod = await loadVerifyModule();
+    const baseLinux = baseAllowedEntries('tvek', { withNotices: true });
+
+    for (const badImageEntry of [
+      'extension/images/icon.svg',
+      'extension/images/other.png',
+      'extension/images/ICON.PNG',
+      'extension/images/sub/',
+      'extension/images/sub/icon.png',
+      'extension/images',
+    ]) {
+      assert.throws(
+        () => mod.verifyVsixEntries([...baseLinux, badImageEntry], { target: 'linux-x64', release: true }),
+        /Disallowed VSIX (?:directory )?entry outside allowlist/,
+        `Expected rejection for "${badImageEntry}"`,
+      );
+    }
   });
 
   it('rejects tmp files, forbidden directories, extra/wrong binaries, and arbitrary files outside allowlist', async () => {

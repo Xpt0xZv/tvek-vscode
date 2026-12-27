@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { TextDecoder } from 'node:util';
 import zlib from 'node:zlib';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -14,6 +15,7 @@ export const UPSTREAM_REPO = 'Xpt0xZv/tvek';
 export const NOTICES_FILENAME = 'THIRD-PARTY-NOTICES.txt';
 export const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024; // 128 MiB
+export const MAX_NOTICES_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DOWNLOAD_TIMEOUT_MS = 30_000;
 export const MAX_REDIRECTS = 5;
 
@@ -118,10 +120,10 @@ export function validateVersion(rawVersion) {
   if (typeof rawVersion !== 'string') {
     throw new Error('Invalid tvek version: expected string.');
   }
-  const normalized = rawVersion.trim().replace(/^v/, '');
+  const normalized = rawVersion.replace(/^v/, '');
   if (!SEMVER_REGEX.test(normalized)) {
     throw new Error(
-      `Invalid tvek SemVer version "${rawVersion}": expected X.Y.Z or X.Y.Z-prerelease.`,
+      `Invalid tvek SemVer version "${sanitizeLogText(rawVersion)}": expected X.Y.Z or X.Y.Z-prerelease.`,
     );
   }
   return normalized;
@@ -144,7 +146,9 @@ export function resolveVersion({
       return validateVersion(pkg.tvekVersion);
     }
   }
-  return '0.1.3';
+  throw new Error(
+    `Missing pinned "tvekVersion" in "${packageJsonPath}" and no --version or TVEK_VERSION was provided.`,
+  );
 }
 
 export function resolveTarget(
@@ -450,21 +454,32 @@ function parsePaxRecords(buffer) {
   return records;
 }
 
-export function extractTarGzEntry(
+function isNoticesEntryPath(normalizedEntryPath) {
+  return path.posix.basename(normalizedEntryPath) === NOTICES_FILENAME;
+}
+
+function scanTarGzEntries(
   gzBuffer,
-  expectedEntry,
-  maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+  {
+    targetEntry,
+    includeNotices = false,
+    maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+    maxNoticesBytes = MAX_NOTICES_BYTES,
+  } = {},
 ) {
   if (!Buffer.isBuffer(gzBuffer)) {
     throw new Error('extractTarGzEntry expects a Buffer.');
   }
-  const normalizedTarget = validateArchiveEntryPath(expectedEntry);
+  const normalizedTarget =
+    targetEntry !== undefined ? validateArchiveEntryPath(targetEntry) : undefined;
+  const effectiveMaxNotices = Math.min(maxNoticesBytes, maxUncompressedBytes);
   const tarBuffer = zlib.gunzipSync(gzBuffer, { maxOutputLength: maxUncompressedBytes });
 
   let offset = 0;
   let pendingPaxPath = null;
   let pendingLongName = null;
-  let extracted = null;
+  let binaryBytes = null;
+  let noticesBytes = null;
 
   while (offset + 512 <= tarBuffer.length) {
     const header = tarBuffer.subarray(offset, offset + 512);
@@ -535,11 +550,26 @@ export function extractTarGzEntry(
     const normalizedEntryPath = validateArchiveEntryPath(rawEntryPath);
 
     if (typeflag === '0') {
-      if (normalizedEntryPath === normalizedTarget) {
-        if (extracted !== null) {
+      if (normalizedTarget !== undefined && normalizedEntryPath === normalizedTarget) {
+        if (binaryBytes !== null) {
           throw new Error(`Duplicate binary entry "${normalizedTarget}" in tar archive.`);
         }
-        extracted = Buffer.from(tarBuffer.subarray(dataStart, dataEnd));
+        binaryBytes = Buffer.from(tarBuffer.subarray(dataStart, dataEnd));
+      } else if (includeNotices && isNoticesEntryPath(normalizedEntryPath)) {
+        if (noticesBytes !== null) {
+          throw new Error(`Duplicate notices entry "${NOTICES_FILENAME}" in tar archive.`);
+        }
+        if (size === 0) {
+          throw new Error(
+            `Empty notices entry "${sanitizeLogText(normalizedEntryPath)}" in tar archive.`,
+          );
+        }
+        if (size > effectiveMaxNotices) {
+          throw new Error(
+            `Notices entry "${sanitizeLogText(normalizedEntryPath)}" exceeds maximum allowed size (${size} bytes).`,
+          );
+        }
+        noticesBytes = Buffer.from(tarBuffer.subarray(dataStart, dataEnd));
       }
     } else if (typeflag !== '5') {
       throw new Error(`Unsupported tar entry typeflag "${typeflag}" for "${rawEntryPath}".`);
@@ -548,10 +578,24 @@ export function extractTarGzEntry(
     offset = nextHeaderOffset;
   }
 
-  if (extracted === null) {
+  return { binaryBytes, noticesBytes };
+}
+
+export function extractTarGzEntry(
+  gzBuffer,
+  expectedEntry,
+  maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+) {
+  const normalizedTarget = validateArchiveEntryPath(expectedEntry);
+  const { binaryBytes } = scanTarGzEntries(gzBuffer, {
+    targetEntry: normalizedTarget,
+    includeNotices: false,
+    maxUncompressedBytes,
+  });
+  if (binaryBytes === null) {
     throw new Error(`Expected binary entry "${normalizedTarget}" not found in tar.gz archive.`);
   }
-  return extracted;
+  return binaryBytes;
 }
 
 export function parseZipCentralDirectoryBounds(zipBuffer, archiveLabel = 'zip archive') {
@@ -789,44 +833,80 @@ export function inflateAndVerifyZipPayload(
   return payload;
 }
 
-export function extractZipEntry(
+function scanZipEntries(
   zipBuffer,
-  expectedEntry,
-  maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+  {
+    targetEntry,
+    includeNotices = false,
+    maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+    maxNoticesBytes = MAX_NOTICES_BYTES,
+  } = {},
 ) {
   if (!Buffer.isBuffer(zipBuffer)) {
     throw new Error('extractZipEntry expects a Buffer.');
   }
-  const normalizedTarget = validateArchiveEntryPath(expectedEntry);
+  const normalizedTarget =
+    targetEntry !== undefined ? validateArchiveEntryPath(targetEntry) : undefined;
+  const effectiveMaxNotices = Math.min(maxNoticesBytes, maxUncompressedBytes);
   const { totalEntries, cdOffset, cdEnd } = parseZipCentralDirectoryBounds(
     zipBuffer,
     'zip archive',
   );
 
   let cursor = cdOffset;
-  let extracted = null;
+  let binaryBytes = null;
+  let noticesBytes = null;
 
   for (let i = 0; i < totalEntries; i++) {
     const entry = parseZipEntryMetadata(zipBuffer, cursor, cdEnd, i, 'zip');
     const compressedSlice = readValidatedZipLocalPayload(zipBuffer, cdOffset, entry, 'zip');
 
-    if (!entry.isDirectory && entry.normalizedName === normalizedTarget) {
-      if (extracted !== null) {
-        throw new Error(`Duplicate binary entry "${normalizedTarget}" in zip archive.`);
-      }
-      if (entry.uncompressedSize > maxUncompressedBytes) {
-        throw new Error(
-          `Zip entry "${sanitizeLogText(entry.rawName)}" exceeds maximum uncompressed size (${entry.uncompressedSize} bytes).`,
-        );
-      }
+    if (!entry.isDirectory) {
+      if (normalizedTarget !== undefined && entry.normalizedName === normalizedTarget) {
+        if (binaryBytes !== null) {
+          throw new Error(`Duplicate binary entry "${normalizedTarget}" in zip archive.`);
+        }
+        if (entry.uncompressedSize > maxUncompressedBytes) {
+          throw new Error(
+            `Zip entry "${sanitizeLogText(entry.rawName)}" exceeds maximum uncompressed size (${entry.uncompressedSize} bytes).`,
+          );
+        }
 
-      const payload = inflateAndVerifyZipPayload(
-        compressedSlice,
-        entry,
-        maxUncompressedBytes,
-        'zip',
-      );
-      extracted = entry.compressionMethod === 0 ? Buffer.from(payload) : payload;
+        const payload = inflateAndVerifyZipPayload(
+          compressedSlice,
+          entry,
+          maxUncompressedBytes,
+          'zip',
+        );
+        binaryBytes = entry.compressionMethod === 0 ? Buffer.from(payload) : payload;
+      } else if (includeNotices && isNoticesEntryPath(entry.normalizedName)) {
+        if (noticesBytes !== null) {
+          throw new Error(`Duplicate notices entry "${NOTICES_FILENAME}" in zip archive.`);
+        }
+        if (entry.uncompressedSize === 0) {
+          throw new Error(
+            `Empty notices entry "${sanitizeLogText(entry.normalizedName)}" in zip archive.`,
+          );
+        }
+        if (entry.uncompressedSize > effectiveMaxNotices) {
+          throw new Error(
+            `Notices entry "${sanitizeLogText(entry.normalizedName)}" exceeds maximum allowed size (${entry.uncompressedSize} bytes).`,
+          );
+        }
+
+        const payload = inflateAndVerifyZipPayload(
+          compressedSlice,
+          entry,
+          effectiveMaxNotices,
+          'zip',
+        );
+        if (payload.length === 0) {
+          throw new Error(
+            `Empty notices entry "${sanitizeLogText(entry.normalizedName)}" in zip archive.`,
+          );
+        }
+        noticesBytes = entry.compressionMethod === 0 ? Buffer.from(payload) : payload;
+      }
     }
 
     cursor = entry.headerEnd;
@@ -836,10 +916,86 @@ export function extractZipEntry(
     throw new Error('Corrupt zip archive: Central Directory size does not match parsed entries.');
   }
 
-  if (extracted === null) {
+  return { binaryBytes, noticesBytes };
+}
+
+export function extractZipEntry(
+  zipBuffer,
+  expectedEntry,
+  maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+) {
+  const normalizedTarget = validateArchiveEntryPath(expectedEntry);
+  const { binaryBytes } = scanZipEntries(zipBuffer, {
+    targetEntry: normalizedTarget,
+    includeNotices: false,
+    maxUncompressedBytes,
+  });
+  if (binaryBytes === null) {
     throw new Error(`Expected binary entry "${normalizedTarget}" not found in zip archive.`);
   }
-  return extracted;
+  return binaryBytes;
+}
+
+export function extractOptionalNotices(
+  archiveBuffer,
+  format,
+  {
+    maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+    maxNoticesBytes = MAX_NOTICES_BYTES,
+  } = {},
+) {
+  if (format === 'zip') {
+    return scanZipEntries(archiveBuffer, {
+      includeNotices: true,
+      maxUncompressedBytes,
+      maxNoticesBytes,
+    }).noticesBytes;
+  }
+  if (format === 'tar.gz') {
+    return scanTarGzEntries(archiveBuffer, {
+      includeNotices: true,
+      maxUncompressedBytes,
+      maxNoticesBytes,
+    }).noticesBytes;
+  }
+  throw new Error(`Unsupported archive format "${sanitizeLogText(format)}".`);
+}
+
+export function extractArchiveBundle(
+  archiveBuffer,
+  targetInfo,
+  {
+    includeNotices = false,
+    maxUncompressedBytes = MAX_UNCOMPRESSED_BYTES,
+    maxNoticesBytes = MAX_NOTICES_BYTES,
+  } = {},
+) {
+  const normalizedTarget = validateArchiveEntryPath(targetInfo.entry);
+  let result;
+  if (targetInfo.format === 'zip') {
+    result = scanZipEntries(archiveBuffer, {
+      targetEntry: normalizedTarget,
+      includeNotices,
+      maxUncompressedBytes,
+      maxNoticesBytes,
+    });
+  } else if (targetInfo.format === 'tar.gz') {
+    result = scanTarGzEntries(archiveBuffer, {
+      targetEntry: normalizedTarget,
+      includeNotices,
+      maxUncompressedBytes,
+      maxNoticesBytes,
+    });
+  } else {
+    throw new Error(`Unsupported archive format "${sanitizeLogText(targetInfo.format)}".`);
+  }
+
+  if (result.binaryBytes === null) {
+    throw new Error(
+      `Expected binary entry "${normalizedTarget}" not found in ${targetInfo.format} archive.`,
+    );
+  }
+  return result;
 }
 
 export function isAllowedDownloadUrl(rawUrl) {
@@ -1053,19 +1209,71 @@ function readLocalBinaryPayload(localBin) {
   }
 }
 
-function verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer) {
-  if (!Buffer.isBuffer(noticesBytes) || noticesBytes.length === 0) {
+export function normalizeNoticesBuffer(rawBytes) {
+  if (!Buffer.isBuffer(rawBytes) || rawBytes.length === 0) {
+    throw new Error(`Upstream ${NOTICES_FILENAME} is empty or invalid.`);
+  }
+  if (rawBytes.length > MAX_NOTICES_BYTES) {
     throw new Error(
-      `Downloaded upstream ${NOTICES_FILENAME} for v${resolvedVer} is empty or invalid.`,
+      `Upstream ${NOTICES_FILENAME} exceeds maximum allowed size (${rawBytes.length} bytes).`,
     );
   }
-  verifySha256(noticesBytes, noticesSha256);
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBytes);
+  } catch (err) {
+    throw new Error(`Upstream ${NOTICES_FILENAME} is not valid UTF-8.`, { cause: err });
+  }
+  if (text.includes('\0')) {
+    throw new Error(`Upstream ${NOTICES_FILENAME} contains a disallowed NUL byte.`);
+  }
+  return Buffer.from(text.replace(/\r\n/g, '\n'), 'utf8');
+}
+
+function verifyNoticesBuffer(rawNoticesBytes, noticesSha256, sumsMap, resolvedVer) {
+  if (!Buffer.isBuffer(rawNoticesBytes) || rawNoticesBytes.length === 0) {
+    throw new Error(
+      `Upstream ${NOTICES_FILENAME} for v${resolvedVer} is empty or invalid.`,
+    );
+  }
+  if (rawNoticesBytes.length > MAX_NOTICES_BYTES) {
+    throw new Error(
+      `Upstream ${NOTICES_FILENAME} for v${resolvedVer} exceeds maximum allowed size (${rawNoticesBytes.length} bytes).`,
+    );
+  }
+  const normalizedBytes = normalizeNoticesBuffer(rawNoticesBytes);
+  verifySha256(normalizedBytes, noticesSha256);
   const sumsNoticesSha = sumsMap.get(NOTICES_FILENAME);
-  if (sumsNoticesSha !== undefined && !digestsEqual(sumsNoticesSha, noticesSha256)) {
+  if (sumsNoticesSha !== undefined) {
+    const rawSha = crypto.createHash('sha256').update(rawNoticesBytes).digest('hex');
+    const normalizedSha = crypto.createHash('sha256').update(normalizedBytes).digest('hex');
+    if (
+      !digestsEqual(sumsNoticesSha, rawSha) &&
+      !digestsEqual(sumsNoticesSha, normalizedSha)
+    ) {
+      throw new Error(
+        `SHA256SUMS digest drift for "${NOTICES_FILENAME}" (v${resolvedVer}): SHA256SUMS lists ${sumsNoticesSha}, expected pinned ${noticesSha256}.`,
+      );
+    }
+  }
+  return normalizedBytes;
+}
+
+function verifyDownloadedArchive(archiveBytes, sumsBytes, targetInfo, pinnedArchiveSha256, resolvedVer) {
+  verifySha256(archiveBytes, pinnedArchiveSha256);
+  const sumsMap = parseSha256Sums(sumsBytes.toString('utf8'));
+  const sumsArchiveSha256 = sumsMap.get(targetInfo.archive);
+  if (!sumsArchiveSha256) {
     throw new Error(
-      `SHA256SUMS digest drift for "${NOTICES_FILENAME}" (v${resolvedVer}): SHA256SUMS lists ${sumsNoticesSha}, expected pinned ${noticesSha256}.`,
+      `Archive "${targetInfo.archive}" was not listed in SHA256SUMS for v${resolvedVer}.`,
     );
   }
+  if (!digestsEqual(sumsArchiveSha256, pinnedArchiveSha256)) {
+    throw new Error(
+      `SHA256SUMS digest drift for "${targetInfo.archive}" (v${resolvedVer}): SHA256SUMS lists ${sumsArchiveSha256}, expected pinned ${pinnedArchiveSha256}.`,
+    );
+  }
+  return sumsMap;
 }
 
 function assertPinnedVersionMatches(resolvedVer, pinnedVersion) {
@@ -1105,22 +1313,39 @@ export async function fetchOrStageBinary({
       };
     }
 
-    const { pinnedVersion, noticesSha256 } = loadPackagePins(packageJsonPath, {
+    const { pinnedVersion, sha256Map, noticesSha256 } = loadPackagePins(packageJsonPath, {
       requireNotices: true,
     });
     const resolvedVer = resolveVersion({ cliVersion: version, envVersion, packageJsonPath });
     assertPinnedVersionMatches(resolvedVer, pinnedVersion);
 
+    const pinnedArchiveSha256 = sha256Map[targetInfo.target];
     const baseUrl = `https://github.com/${UPSTREAM_REPO}/releases/download/v${resolvedVer}`;
-    const [sumsBytes, noticesBytes] = await Promise.all([
+    const [sumsBytes, archiveBytes] = await Promise.all([
       downloadFn(`${baseUrl}/SHA256SUMS`),
-      downloadFn(`${baseUrl}/${NOTICES_FILENAME}`),
+      downloadFn(`${baseUrl}/${targetInfo.archive}`),
     ]);
-    const sumsMap = parseSha256Sums(sumsBytes.toString('utf8'));
-    verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer);
+    const sumsMap = verifyDownloadedArchive(
+      archiveBytes,
+      sumsBytes,
+      targetInfo,
+      pinnedArchiveSha256,
+      resolvedVer,
+    );
+
+    let noticesBytes = extractOptionalNotices(archiveBytes, targetInfo.format);
+    if (noticesBytes === null) {
+      noticesBytes = await downloadFn(`${baseUrl}/${NOTICES_FILENAME}`);
+    }
+    const normalizedNoticesBytes = verifyNoticesBuffer(
+      noticesBytes,
+      noticesSha256,
+      sumsMap,
+      resolvedVer,
+    );
 
     const destPath = stageBinaryBufferAtomically(payload, resolvedOutDir, targetInfo);
-    writeFileAtomically(noticesBytes, resolvedNoticesPath, 0o644);
+    writeFileAtomically(normalizedNoticesBytes, resolvedNoticesPath, 0o644);
     return {
       destPath,
       target: targetInfo.target,
@@ -1143,44 +1368,41 @@ export async function fetchOrStageBinary({
   const pinnedArchiveSha256 = sha256Map[targetInfo.target];
   const shouldFetchNotices = Boolean(requireNotices) || noticesSha256 !== null;
 
-  // (3) Download SHA256SUMS, target archive, and optionally THIRD-PARTY-NOTICES.txt
+  // (3) Download SHA256SUMS and target archive
   const baseUrl = `https://github.com/${UPSTREAM_REPO}/releases/download/v${resolvedVer}`;
   const sumsUrl = `${baseUrl}/SHA256SUMS`;
   const archiveUrl = `${baseUrl}/${targetInfo.archive}`;
 
-  const [sumsBytes, archiveBytes, noticesBytes] = await Promise.all([
+  const [sumsBytes, archiveBytes] = await Promise.all([
     downloadFn(sumsUrl),
     downloadFn(archiveUrl),
-    shouldFetchNotices ? downloadFn(`${baseUrl}/${NOTICES_FILENAME}`) : Promise.resolve(null),
   ]);
 
-  // (4) Verify archive digest against pinned tvekSha256[target] using timingSafeEqual
-  verifySha256(archiveBytes, pinnedArchiveSha256);
+  // (4) Verify archive digest against pinned tvekSha256[target] and SHA256SUMS (fail closed on drift)
+  const sumsMap = verifyDownloadedArchive(
+    archiveBytes,
+    sumsBytes,
+    targetInfo,
+    pinnedArchiveSha256,
+    resolvedVer,
+  );
 
-  // (5) Verify SHA256SUMS entry exists and equals pin (fail closed on drift)
-  const sumsMap = parseSha256Sums(sumsBytes.toString('utf8'));
-  const sumsArchiveSha256 = sumsMap.get(targetInfo.archive);
-  if (!sumsArchiveSha256) {
-    throw new Error(
-      `Archive "${targetInfo.archive}" was not listed in SHA256SUMS for v${resolvedVer}.`,
-    );
-  }
-  if (!digestsEqual(sumsArchiveSha256, pinnedArchiveSha256)) {
-    throw new Error(
-      `SHA256SUMS digest drift for "${targetInfo.archive}" (v${resolvedVer}): SHA256SUMS lists ${sumsArchiveSha256}, expected pinned ${pinnedArchiveSha256}.`,
-    );
-  }
+  // (5) Extract binary (and bundled notices if needed) in memory in a single pass
+  const { binaryBytes, noticesBytes: archiveNoticesBytes } = extractArchiveBundle(
+    archiveBytes,
+    targetInfo,
+    { includeNotices: shouldFetchNotices },
+  );
 
+  let noticesBytes = archiveNoticesBytes;
   if (shouldFetchNotices) {
-    verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer);
+    if (noticesBytes === null) {
+      noticesBytes = await downloadFn(`${baseUrl}/${NOTICES_FILENAME}`);
+    }
+    noticesBytes = verifyNoticesBuffer(noticesBytes, noticesSha256, sumsMap, resolvedVer);
   }
 
-  // (6) Only then extract in memory and atomically stage outputs
-  const binaryBytes =
-    targetInfo.format === 'zip'
-      ? extractZipEntry(archiveBytes, targetInfo.entry)
-      : extractTarGzEntry(archiveBytes, targetInfo.entry);
-
+  // (6) Only then atomically stage outputs
   const destPath = stageBinaryBufferAtomically(binaryBytes, resolvedOutDir, targetInfo);
   if (shouldFetchNotices) {
     writeFileAtomically(noticesBytes, resolvedNoticesPath, 0o644);
