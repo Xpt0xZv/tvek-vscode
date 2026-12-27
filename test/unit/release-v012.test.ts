@@ -898,10 +898,45 @@ describe('v0.1.2 adversarial release verification', () => {
     assert.match(changelog, /^\[0\.1\.1\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/compare\/v0\.1\.0\.\.\.v0\.1\.1$/m);
     assert.match(changelog, /^\[0\.1\.0\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/releases\/tag\/v0\.1\.0$/m);
 
-    assert.equal(readme.includes('http://www.apache.org'), false);
-    assert.equal(readme.includes('http://opensource.org'), false);
-    assert.ok(readme.includes('https://www.apache.org/licenses/LICENSE-2.0'));
-    assert.ok(readme.includes('https://opensource.org/licenses/MIT'));
+    const parsedUrls: URL[] = [];
+    for (const token of readme.split(/[\s<>()[\]]+/)) {
+      const cleaned = token.replace(/[.,;]+$/, '');
+      if (!cleaned.includes('://')) {
+        continue;
+      }
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          parsedUrls.push(parsed);
+        }
+      } catch {
+        // Ignore non-URL documentation tokens containing "://".
+      }
+    }
+    const licenseHosts = new Set(['www.apache.org', 'opensource.org']);
+    assert.equal(
+      parsedUrls.some((u) => u.protocol === 'http:' && licenseHosts.has(u.hostname)),
+      false,
+      'README license links must not use insecure http:',
+    );
+    assert.ok(
+      parsedUrls.some(
+        (u) =>
+          u.protocol === 'https:' &&
+          u.hostname === 'www.apache.org' &&
+          u.pathname === '/licenses/LICENSE-2.0',
+      ),
+      'README must link Apache-2.0 over HTTPS',
+    );
+    assert.ok(
+      parsedUrls.some(
+        (u) =>
+          u.protocol === 'https:' &&
+          u.hostname === 'opensource.org' &&
+          u.pathname === '/licenses/MIT',
+      ),
+      'README must link MIT over HTTPS',
+    );
     assert.ok(readme.includes('vsce package --no-dependencies'));
     assert.ok(readme.toLowerCase().includes('may contain secrets'));
 
