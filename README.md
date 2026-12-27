@@ -12,19 +12,19 @@ Fast RFC 8259 JSON and JSONC linting, formatting, and syntax auto-fixing for Vis
 
 ## Quick Start (`settings.json`)
 
-To configure `tvek` (`xpt0xzv.tvek-vscode`) as your default JSON/JSONC formatter with format-on-save and automatic syntax repair on save, add the following to your VS Code `settings.json`:
+To configure `tvek` (`xpt0xzv.tvek`) as your default JSON/JSONC formatter with format-on-save and automatic syntax repair on save, add the following to your VS Code `settings.json`:
 
 ```json
 {
   "[json]": {
-    "editor.defaultFormatter": "xpt0xzv.tvek-vscode",
+    "editor.defaultFormatter": "xpt0xzv.tvek",
     "editor.formatOnSave": true,
     "editor.codeActionsOnSave": {
       "source.fixAll.tvek": "explicit"
     }
   },
   "[jsonc]": {
-    "editor.defaultFormatter": "xpt0xzv.tvek-vscode",
+    "editor.defaultFormatter": "xpt0xzv.tvek",
     "editor.formatOnSave": true,
     "editor.codeActionsOnSave": {
       "source.fixAll.tvek": "explicit"

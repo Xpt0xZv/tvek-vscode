@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 
 import type { TvekExtensionApi } from '../../src/types.js';
 
-const EXTENSION_ID = 'xpt0xzv.tvek-vscode';
+const EXTENSION_ID = 'xpt0xzv.tvek';
 
 function resolveTestServerBinaryPath(): string {
   const localEnv = process.env.TVEK_LOCAL_BIN;

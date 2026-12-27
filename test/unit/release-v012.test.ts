@@ -670,6 +670,7 @@ describe('v0.1.2 adversarial release verification', () => {
 
   it('enforces package manifest, lockfile, icon PNG IHDR, activationEvents, and .vscodeignore invariants', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      name: string;
       version: string;
       tvekVersion: string;
       tvekSha256: Record<string, string>;
@@ -683,7 +684,8 @@ describe('v0.1.2 adversarial release verification', () => {
       packages: Record<string, { version: string }>;
     };
 
-    assert.equal(pkg.version, '0.1.2');
+    assert.equal(pkg.name, 'tvek');
+    assert.equal(pkg.version, '0.1.3');
     assert.equal(lock.version, pkg.version);
     assert.equal(lock.packages['']?.version, pkg.version);
     assert.equal(pkg.tvekVersion, '0.1.7');
@@ -890,10 +892,12 @@ describe('v0.1.2 adversarial release verification', () => {
     const changelog = fs.readFileSync(path.join(REPO_ROOT, 'CHANGELOG.md'), 'utf8');
     const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
 
+    const idx013 = changelog.indexOf('## [0.1.3] - 2026-');
     const idx012 = changelog.indexOf('## [0.1.2] - 2026-');
     const idx011 = changelog.indexOf('## [0.1.1] - 2026-');
     const idx010 = changelog.indexOf('## [0.1.0] - 2026-');
-    assert.ok(idx012 >= 0 && idx011 > idx012 && idx010 > idx011, 'CHANGELOG version sections out of order');
+    assert.ok(idx013 >= 0 && idx012 > idx013 && idx011 > idx012 && idx010 > idx011, 'CHANGELOG version sections out of order');
+    assert.match(changelog, /^\[0\.1\.3\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/compare\/v0\.1\.2\.\.\.v0\.1\.3$/m);
     assert.match(changelog, /^\[0\.1\.2\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/compare\/v0\.1\.1\.\.\.v0\.1\.2$/m);
     assert.match(changelog, /^\[0\.1\.1\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/compare\/v0\.1\.0\.\.\.v0\.1\.1$/m);
     assert.match(changelog, /^\[0\.1\.0\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/releases\/tag\/v0\.1\.0$/m);
