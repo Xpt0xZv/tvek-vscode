@@ -373,7 +373,8 @@ jobs:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          # Temporarily disabled while OVSX_PAT is not configured:
+          # OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
           missing=0
           if [[ "${VSCE_ENABLE_OIDC,,}" == "true" ]]; then
@@ -394,10 +395,11 @@ jobs:
               missing=1
             fi
           fi
-          if [ -z "${OVSX_PAT:-}" ]; then
-            echo "::error::OVSX_PAT secret is not set."
-            missing=1
-          fi
+          # Temporarily disabled while OVSX_PAT is not configured:
+          # if [ -z "${OVSX_PAT:-}" ]; then
+          #   echo "::error::OVSX_PAT secret is not set."
+          #   missing=1
+          # fi
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
@@ -478,20 +480,21 @@ jobs:
           # vsce reads VSCE_PAT directly from process.env.VSCE_PAT without exposing the token on argv.
           npx --no-install vsce publish --skip-duplicate --packagePath "${vsix_files[@]}"
 
-      - name: Publish to Open VSX Registry
-        shell: bash
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          if [ -z "${OVSX_PAT:-}" ]; then
-            echo "::error::OVSX_PAT secret is not set; refusing to skip Open VSX publish."
-            exit 1
-          fi
-          shopt -s nullglob
-          vsix_files=( release-assets/*.vsix )
-          if [ "${#vsix_files[@]}" -ne 7 ]; then
-            echo "::error::Expected exactly 7 .vsix files in release-assets/, found ${#vsix_files[@]}"
-            exit 1
-          fi
-          # ovsx reads OVSX_PAT directly from process.env.OVSX_PAT without exposing the token on argv.
-          npx --no-install ovsx publish --skip-duplicate --packagePath "${vsix_files[@]}"
+      # Temporarily disabled while OVSX_PAT is not configured:
+      # - name: Publish to Open VSX Registry
+      #   shell: bash
+      #   env:
+      #     OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      #   run: |
+      #     if [ -z "${OVSX_PAT:-}" ]; then
+      #       echo "::error::OVSX_PAT secret is not set; refusing to skip Open VSX publish."
+      #       exit 1
+      #     fi
+      #     shopt -s nullglob
+      #     vsix_files=( release-assets/*.vsix )
+      #     if [ "${#vsix_files[@]}" -ne 7 ]; then
+      #       echo "::error::Expected exactly 7 .vsix files in release-assets/, found ${#vsix_files[@]}"
+      #       exit 1
+      #     fi
+      #     # ovsx reads OVSX_PAT directly from process.env.OVSX_PAT without exposing the token on argv.
+      #     npx --no-install ovsx publish --skip-duplicate --packagePath "${vsix_files[@]}"
