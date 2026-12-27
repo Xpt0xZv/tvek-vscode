@@ -44,7 +44,7 @@ To configure `tvek` (`xpt0xzv.tvek-vscode`) as your default JSON/JSONC formatter
 npm install
 npm run fetch-binary
 npm run build
-npx @vscode/vsce package
+npx @vscode/vsce package --no-dependencies
 ```
 
 ## Workspace Trust & Security Model
@@ -76,7 +76,7 @@ Changes to any `tvek.*` setting automatically restart the `tvek` language server
 | `tvek.lineWidth` | `number` | `80` | Maximum target line width for inline array compaction (`0..=4096`). |
 | `tvek.minify` | `boolean` | `false` | Format JSON documents into compact single-line output without insignificant whitespace. |
 | `tvek.maxSize` | `number` | `104857600` | Maximum document size in bytes accepted by `tvek server` (`1..=104857600`, 100 MiB). |
-| `tvek.trace.server` | `"off" \| "messages" \| "verbose"` | `"off"` | Trace LSP JSON-RPC messages between VS Code and the `tvek` server. |
+| `tvek.trace.server` | `"off" \| "messages" \| "verbose"` | `"off"` | Traces LSP traffic to the `tvek` Output channel. `'verbose'` logs full message payloads, including complete document contents that may contain secrets. Keep `'off'` unless debugging, and redact before sharing logs. |
 
 ## Commands
 
@@ -90,7 +90,7 @@ Changes to any `tvek.*` setting automatically restart the `tvek` language server
 
 Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
-- MIT License ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT License ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.

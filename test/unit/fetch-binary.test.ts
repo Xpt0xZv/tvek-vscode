@@ -23,6 +23,7 @@ interface TargetMetadata {
 
 interface FetchBinaryModule {
   TARGETS: Record<string, TargetMetadata>;
+  MAX_NOTICES_BYTES: number;
   computeCrc32(buf: Buffer): number;
   resolveTarget(
     explicitTarget?: string,
@@ -49,6 +50,21 @@ interface FetchBinaryModule {
     expectedEntry: string,
     maxUncompressedBytes?: number,
   ): Buffer;
+  extractOptionalNotices(
+    archiveBuffer: Buffer,
+    format: 'zip' | 'tar.gz',
+    options?: { maxUncompressedBytes?: number; maxNoticesBytes?: number },
+  ): Buffer | null;
+  extractArchiveBundle(
+    archiveBuffer: Buffer,
+    targetInfo: TargetMetadata,
+    options?: {
+      includeNotices?: boolean;
+      maxUncompressedBytes?: number;
+      maxNoticesBytes?: number;
+    },
+  ): { binaryBytes: Buffer; noticesBytes: Buffer | null };
+  normalizeNoticesBuffer(rawBytes: Buffer): Buffer;
   isAllowedDownloadUrl(rawUrl: string): boolean;
   downloadHttpsBuffer(
     rawUrl: string,
@@ -94,6 +110,20 @@ interface FetchBinaryModule {
 }
 
 interface PinTvekModule {
+  LATEST_RELEASE_API_URL: string;
+  MAX_RELEASE_JSON_BYTES: number;
+  fetchGithubApiJson(
+    rawUrl?: string,
+    options?: {
+      maxBytes?: number;
+      timeoutMs?: number;
+      token?: string;
+    },
+  ): Promise<unknown>;
+  resolveLatestRelease(options?: {
+    fetchJsonFn?: (url: string) => Promise<unknown>;
+    currentVersion?: string | null;
+  }): Promise<string>;
   generatePins(options: {
     version: string;
     downloadFn?: (url: string) => Promise<Buffer>;
@@ -110,7 +140,7 @@ interface PinTvekModule {
     tvekNoticesSha256: string | null;
   }>;
   parseCliArgs(argv: ReadonlyArray<string>): {
-    version: string;
+    version: string | undefined;
     skipAttestation: boolean;
   };
 }
@@ -316,6 +346,32 @@ function buildZip(
   return Buffer.concat([...localParts, cdBuffer, eocd]);
 }
 
+function buildTargetArchive(
+  computeCrc32: (buf: Buffer) => number,
+  info: TargetMetadata,
+  {
+    binaryData = Buffer.from(`archive-${info.target}`, 'utf8'),
+    noticesData,
+    noticesEntryName,
+  }: {
+    binaryData?: Buffer;
+    noticesData?: Buffer;
+    noticesEntryName?: string;
+  } = {},
+): Buffer {
+  const entries: Array<{ name: string; data: Buffer }> = [
+    { name: info.entry, data: binaryData },
+  ];
+  if (noticesData !== undefined) {
+    const dir = path.posix.dirname(info.entry);
+    entries.push({
+      name: noticesEntryName ?? `${dir}/THIRD-PARTY-NOTICES.txt`,
+      data: noticesData,
+    });
+  }
+  return info.format === 'zip' ? buildZip(computeCrc32, entries) : buildTarGz(entries);
+}
+
 describe('fetch-binary supply-chain & archive security invariants', () => {
   it('maps all 7 VSCE targets accurately and rejects unknown targets', async () => {
     const mod = await loadFetchModule();
@@ -433,11 +489,21 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       '1.2.3/../../evil',
       '0.1.4?token=leak',
       '0.1.4;rm -rf /',
+      'v0.1.6\r\n',
+      '0.1.6\n',
+      ' 0.1.6',
+      '0.1.6 ',
+      ' v0.1.6',
+      'v0.1.6\t',
+      '0.1.6\0',
       null,
       123,
     ]) {
       assert.throws(() => mod.validateVersion(bad), /Invalid tvek/);
     }
+    assert.throws(() => mod.resolveVersion({ cliVersion: 'v0.1.6\r\n' }), /Invalid tvek/);
+    const pinMod = await loadPinModule();
+    assert.throws(() => pinMod.parseCliArgs(['--version', 'v0.1.6\r\n']), /Invalid tvek/);
   });
 
   it('enforces HTTPS github.com / *.githubusercontent.com URL allowlist and blocks disallowed redirects', async () => {
@@ -1472,7 +1538,7 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       assert.equal(res5.source, 'local');
       assert.equal(fs.existsSync(path.join(tmpRoot, 'case5', 'bundled', 'THIRD-PARTY-NOTICES.txt')), false);
 
-      // 6. TVEK_LOCAL_BIN + requireNotices=true fetches and writes notices alongside local binary
+      // 6. TVEK_LOCAL_BIN + requireNotices=true fetches/verifies archive and writes notices alongside local binary
       const outDir6 = path.join(tmpRoot, 'case6', 'bundled', 'bin');
       const res6 = await mod.fetchOrStageBinary({
         target: 'linux-x64',
@@ -1488,7 +1554,10 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
               'utf8',
             );
           }
-          return noticesBytes;
+          if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
+            return noticesBytes;
+          }
+          return tarGz;
         },
       });
       assert.equal(res6.source, 'local');
@@ -1506,32 +1575,42 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
     const pinMod = await loadPinModule();
 
     const archiveBuffers = new Map<string, Buffer>();
+    const archiveBuffersNoNotices = new Map<string, Buffer>();
     const sumLines: string[] = [];
-    for (const info of Object.values(mod.TARGETS)) {
-      const payload = Buffer.from(`archive-${info.target}`, 'utf8');
-      const digest = crypto.createHash('sha256').update(payload).digest('hex');
-      archiveBuffers.set(info.archive, payload);
-      sumLines.push(`${digest}  ${info.archive}`);
-    }
+    const sumLinesNoNotices: string[] = [];
     const noticesPayload = Buffer.from('Upstream THIRD-PARTY-NOTICES\n', 'utf8');
     const noticesDigest = crypto.createHash('sha256').update(noticesPayload).digest('hex');
+    for (const info of Object.values(mod.TARGETS)) {
+      const bundledArchive = buildTargetArchive(mod.computeCrc32, info, {
+        noticesData: noticesPayload,
+      });
+      archiveBuffers.set(info.archive, bundledArchive);
+      sumLines.push(
+        `${crypto.createHash('sha256').update(bundledArchive).digest('hex')}  ${info.archive}`,
+      );
+
+      const plainArchive = buildTargetArchive(mod.computeCrc32, info);
+      archiveBuffersNoNotices.set(info.archive, plainArchive);
+      sumLinesNoNotices.push(
+        `${crypto.createHash('sha256').update(plainArchive).digest('hex')}  ${info.archive}`,
+      );
+    }
     const sumsWithNotices = Buffer.from(
       `${sumLines.join('\n')}\n${noticesDigest}  THIRD-PARTY-NOTICES.txt\n`,
       'utf8',
     );
-    const sumsWithoutNotices = Buffer.from(`${sumLines.join('\n')}\n`, 'utf8');
+    const sumsWithoutNotices = Buffer.from(`${sumLinesNoNotices.join('\n')}\n`, 'utf8');
 
     const warnings: string[] = [];
+    const bundledSeenUrls: string[] = [];
     const snippet = await pinMod.generatePins({
-      version: 'v0.1.4',
+      version: 'v0.1.7',
       warnFn: (msg) => warnings.push(msg),
       spawnFn: () => ({ status: 1, error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }) }),
       downloadFn: async (url: string) => {
+        bundledSeenUrls.push(url);
         if (url.endsWith('/SHA256SUMS')) {
           return sumsWithNotices;
-        }
-        if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
-          return noticesPayload;
         }
         const filename = url.split('/').pop() ?? '';
         const buf = archiveBuffers.get(filename);
@@ -1542,12 +1621,17 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       },
     });
 
-    assert.equal(snippet.tvekVersion, '0.1.4');
+    assert.equal(snippet.tvekVersion, '0.1.7');
     assert.equal(snippet.tvekNoticesSha256, noticesDigest);
     assert.deepEqual(Object.keys(snippet.tvekSha256).sort(), Object.keys(mod.TARGETS).sort());
+    assert.equal(
+      bundledSeenUrls.some((u) => u.endsWith('/THIRD-PARTY-NOTICES.txt')),
+      false,
+      'Must not download standalone THIRD-PARTY-NOTICES.txt when all 7 archives bundle it',
+    );
     assert.ok(warnings.some((w) => w.includes('gh CLI is unavailable')));
 
-    // Missing THIRD-PARTY-NOTICES.txt (HTTP 404 and not in SHA256SUMS) warns and sets null
+    // Missing THIRD-PARTY-NOTICES.txt in all 7 archives + HTTP 404 standalone warns and sets null
     const absentWarnings: string[] = [];
     const snippetNoNotices = await pinMod.generatePins({
       version: '0.1.4',
@@ -1566,7 +1650,7 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
           throw new Error(`HTTP 404 while fetching "${url}".`);
         }
         const filename = url.split('/').pop() ?? '';
-        return archiveBuffers.get(filename)!;
+        return archiveBuffersNoNotices.get(filename)!;
       },
     });
     assert.equal(snippetNoNotices.tvekNoticesSha256, null);
@@ -1576,11 +1660,12 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       if (url.endsWith('/SHA256SUMS')) {
         return sumsWithNotices;
       }
-      if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
-        return noticesPayload;
-      }
       const filename = url.split('/').pop() ?? '';
-      return archiveBuffers.get(filename)!;
+      const buf = archiveBuffers.get(filename);
+      if (!buf) {
+        throw new Error(`Unexpected URL: ${url}`);
+      }
+      return buf;
     };
 
     // gh attestation verify fails closed on missing attestations, 404, 403, or cryptographic errors
@@ -1676,13 +1761,11 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       );
     }
 
-    // --skip-attestation bypasses gh entirely and fetches THIRD-PARTY-NOTICES.txt concurrently with target archives
+    // --skip-attestation bypasses gh entirely and extracts archive-bundled notices without standalone download
     let spawnCalls = 0;
-    let completedDownloads = 0;
-    let completedWhenNoticesStarted = -1;
-    const concurrentStartedUrls: string[] = [];
+    const bundledDownloadUrls: string[] = [];
     const concurrentSnippet = await pinMod.generatePins({
-      version: '0.1.4',
+      version: '0.1.7',
       skipAttestation: true,
       spawnFn: () => {
         spawnCalls++;
@@ -1692,26 +1775,17 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
         if (url.endsWith('/SHA256SUMS')) {
           return sumsWithNotices;
         }
-        concurrentStartedUrls.push(url);
-        if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
-          completedWhenNoticesStarted = completedDownloads;
-        }
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        completedDownloads++;
-        if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
-          return noticesPayload;
-        }
+        bundledDownloadUrls.push(url);
         return archiveBuffers.get(url.split('/').pop() ?? '')!;
       },
     });
     assert.equal(spawnCalls, 0);
     assert.equal(concurrentSnippet.tvekNoticesSha256, noticesDigest);
+    assert.equal(bundledDownloadUrls.length, Object.keys(mod.TARGETS).length);
     assert.equal(
-      completedWhenNoticesStarted,
-      0,
-      'THIRD-PARTY-NOTICES.txt must start concurrently in the same Promise.all batch as target archives',
+      bundledDownloadUrls.some((u) => u.endsWith('/THIRD-PARTY-NOTICES.txt')),
+      false,
     );
-    assert.equal(concurrentStartedUrls.length, Object.keys(mod.TARGETS).length + 1);
 
     // Tampered archive fails SHA-256 verification before attestation or output
     await assert.rejects(
@@ -1736,7 +1810,267 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       version: '0.1.4',
       skipAttestation: true,
     });
-    assert.throws(() => pinMod.parseCliArgs([]), /Missing required argument: --version/);
+    assert.deepEqual(pinMod.parseCliArgs([]), {
+      version: undefined,
+      skipAttestation: false,
+    });
+    assert.deepEqual(pinMod.parseCliArgs(['--skip-attestation']), {
+      version: undefined,
+      skipAttestation: true,
+    });
+    assert.throws(() => pinMod.parseCliArgs(['--version']), /Missing value for --version/);
+    assert.throws(() => pinMod.parseCliArgs(['--version=']), /Missing value for --version/);
+    assert.throws(() => pinMod.parseCliArgs(['--unknown']), /Unknown CLI argument/);
+  });
+
+  it('fails closed in resolveVersion when package.json lacks tvekVersion or does not exist', async () => {
+    const mod = await loadFetchModule();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tvek-resolve-ver-'));
+    try {
+      const noVerPkg = writeTempPkg(tmpRoot, 'no-ver.json', { name: 'tvek-vscode' });
+      assert.throws(
+        () => mod.resolveVersion({ envVersion: '', packageJsonPath: noVerPkg }),
+        /Missing pinned "tvekVersion"/,
+      );
+      assert.throws(
+        () =>
+          mod.resolveVersion({
+            envVersion: '',
+            packageJsonPath: path.join(tmpRoot, 'does-not-exist.json'),
+          }),
+        /Missing pinned "tvekVersion"/,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves latest stable release strictly in pin-tvek and never follows API URLs or leaks tokens', async () => {
+    const mod = await loadFetchModule();
+    const pinMod = await loadPinModule();
+
+    const allAssetNames = [
+      'SHA256SUMS',
+      ...Object.values(mod.TARGETS).map((t) => t.archive),
+    ];
+    const makeRelease = (overrides: Record<string, unknown> = {}) => ({
+      draft: false,
+      prerelease: false,
+      tag_name: 'v0.1.6',
+      assets: allAssetNames.map((name) => ({
+        name,
+        browser_download_url: `https://evil.example.com/steal/${name}`,
+      })),
+      ...overrides,
+    });
+
+    // Valid latest release (equal and newer allowed)
+    assert.equal(
+      await pinMod.resolveLatestRelease({
+        currentVersion: '0.1.4',
+        fetchJsonFn: async (url) => {
+          assert.equal(url, pinMod.LATEST_RELEASE_API_URL);
+          return makeRelease();
+        },
+      }),
+      '0.1.6',
+    );
+    assert.equal(
+      await pinMod.resolveLatestRelease({
+        currentVersion: '0.1.6',
+        fetchJsonFn: async () => makeRelease({ tag_name: 'v0.1.6' }),
+      }),
+      '0.1.6',
+    );
+    assert.equal(
+      await pinMod.resolveLatestRelease({
+        currentVersion: '0.1.6-rc.1',
+        fetchJsonFn: async () => makeRelease({ tag_name: 'v0.1.6' }),
+      }),
+      '0.1.6',
+    );
+
+    // generatePins uses only fixed github.com base URLs even when API contains hostile browser_download_url
+    const requestedUrls: string[] = [];
+    const resolvedVer = await pinMod.resolveLatestRelease({
+      currentVersion: '0.1.4',
+      fetchJsonFn: async () => makeRelease(),
+    });
+    const archiveBuffers = new Map<string, Buffer>();
+    const sumLines: string[] = [];
+    const noticesPayload = Buffer.from('Notices\n', 'utf8');
+    const noticesDigest = crypto.createHash('sha256').update(noticesPayload).digest('hex');
+    for (const info of Object.values(mod.TARGETS)) {
+      const payload = buildTargetArchive(mod.computeCrc32, info, { noticesData: noticesPayload });
+      const digest = crypto.createHash('sha256').update(payload).digest('hex');
+      archiveBuffers.set(info.archive, payload);
+      sumLines.push(`${digest}  ${info.archive}`);
+    }
+    const sums = Buffer.from(
+      `${sumLines.join('\n')}\n${noticesDigest}  THIRD-PARTY-NOTICES.txt\n`,
+      'utf8',
+    );
+    await pinMod.generatePins({
+      version: resolvedVer,
+      skipAttestation: true,
+      downloadFn: async (url) => {
+        requestedUrls.push(url);
+        if (url.endsWith('/SHA256SUMS')) return sums;
+        return archiveBuffers.get(url.split('/').pop() ?? '')!;
+      },
+    });
+    const expectedBase = 'https://github.com/Xpt0xZv/tvek/releases/download/v0.1.6/';
+    assert.equal(requestedUrls.length, Object.keys(mod.TARGETS).length + 1);
+    for (const u of requestedUrls) {
+      assert.ok(u.startsWith(expectedBase), `Unexpected download URL: ${u}`);
+    }
+
+    // Rejections: draft, prerelease, non-boolean flags, bad tags, non-object JSON, missing assets, downgrades
+    const rejections: Array<{ name: string; payload: unknown; currentVersion?: string; pattern: RegExp }> = [
+      { name: 'draft true', payload: makeRelease({ draft: true }), pattern: /draft/ },
+      { name: 'prerelease true', payload: makeRelease({ prerelease: true }), pattern: /prerelease/ },
+      { name: 'draft string', payload: makeRelease({ draft: 'false' }), pattern: /"draft" must be a boolean/ },
+      { name: 'prerelease null', payload: makeRelease({ prerelease: null }), pattern: /"prerelease" must be a boolean/ },
+      { name: 'tag missing v', payload: makeRelease({ tag_name: '0.1.6' }), pattern: /Invalid latest release tag/ },
+      { name: 'tag prerelease suffix', payload: makeRelease({ tag_name: 'v0.1.6-rc.1' }), pattern: /Invalid latest release tag/ },
+      { name: 'tag whitespace', payload: makeRelease({ tag_name: ' v0.1.6' }), pattern: /Invalid latest release tag/ },
+      { name: 'tag traversal', payload: makeRelease({ tag_name: 'v0.1.6/../evil' }), pattern: /Invalid latest release tag/ },
+      { name: 'tag 5-digit segment', payload: makeRelease({ tag_name: 'v0.1.12345' }), pattern: /Invalid latest release tag/ },
+      { name: 'non-object null', payload: null, pattern: /expected a JSON object/ },
+      { name: 'non-object array', payload: [], pattern: /expected a JSON object/ },
+      { name: 'missing assets field', payload: { draft: false, prerelease: false, tag_name: 'v0.1.6' }, pattern: /"assets" must be an array/ },
+      {
+        name: 'missing SHA256SUMS asset',
+        payload: makeRelease({ assets: allAssetNames.filter((n) => n !== 'SHA256SUMS').map((name) => ({ name })) }),
+        pattern: /missing required asset "SHA256SUMS"/,
+      },
+      {
+        name: 'missing target archive',
+        payload: makeRelease({ assets: allAssetNames.filter((n) => n !== 'tvek-x86_64-pc-windows-msvc.zip').map((name) => ({ name })) }),
+        pattern: /missing required asset "tvek-x86_64-pc-windows-msvc\.zip"/,
+      },
+      { name: 'downgrade patch', payload: makeRelease({ tag_name: 'v0.1.3' }), currentVersion: '0.1.4', pattern: /Refusing downgrade/ },
+      { name: 'downgrade numeric minor', payload: makeRelease({ tag_name: 'v0.2.0' }), currentVersion: '0.10.0', pattern: /Refusing downgrade/ },
+      { name: 'downgrade from higher prerelease', payload: makeRelease({ tag_name: 'v0.1.6' }), currentVersion: '0.1.7-rc.1', pattern: /Refusing downgrade/ },
+    ];
+    for (const tc of rejections) {
+      await assert.rejects(
+        () =>
+          pinMod.resolveLatestRelease({
+            currentVersion: tc.currentVersion ?? '0.1.4',
+            fetchJsonFn: async () => tc.payload,
+          }),
+        tc.pattern,
+        `Expected rejection for ${tc.name}`,
+      );
+    }
+
+    // fetchGithubApiJson: redirect refusal, 403/429 hint, 404, non-JSON, >1MiB, disallowed URL, token handling
+    const secretToken = 'ghp_SUPER_SECRET_UNIT_TEST_TOKEN_9876';
+    const seenHeaders: Array<Record<string, unknown>> = [];
+    const apiMock = mock.method(
+      https,
+      'get',
+      (
+        url: string | URL,
+        opts: { headers?: Record<string, unknown> },
+        cb: (res: IncomingMessage) => void,
+      ): ClientRequest => {
+        seenHeaders.push(opts.headers ?? {});
+        const urlStr = String(url);
+        const reqEmitter = new EventEmitter() as ClientRequest;
+        reqEmitter.setTimeout = () => reqEmitter;
+        reqEmitter.destroy = () => reqEmitter;
+        const resEmitter = new EventEmitter() as IncomingMessage;
+        resEmitter.resume = () => resEmitter;
+        resEmitter.destroy = () => resEmitter;
+
+        if (urlStr.endsWith('/redirect')) {
+          resEmitter.statusCode = 302;
+          resEmitter.headers = { location: 'https://api.github.com/other' };
+          queueMicrotask(() => cb(resEmitter));
+        } else if (urlStr.endsWith('/403')) {
+          resEmitter.statusCode = 403;
+          resEmitter.headers = {};
+          queueMicrotask(() => cb(resEmitter));
+        } else if (urlStr.endsWith('/429')) {
+          resEmitter.statusCode = 429;
+          resEmitter.headers = {};
+          queueMicrotask(() => cb(resEmitter));
+        } else if (urlStr.endsWith('/404')) {
+          resEmitter.statusCode = 404;
+          resEmitter.headers = {};
+          queueMicrotask(() => cb(resEmitter));
+        } else if (urlStr.endsWith('/bad-json')) {
+          resEmitter.statusCode = 200;
+          resEmitter.headers = {};
+          queueMicrotask(() => {
+            cb(resEmitter);
+            resEmitter.emit('data', Buffer.from('not-json{', 'utf8'));
+            resEmitter.emit('end');
+          });
+        } else if (urlStr.endsWith('/too-big-cl')) {
+          resEmitter.statusCode = 200;
+          resEmitter.headers = { 'content-length': String(pinMod.MAX_RELEASE_JSON_BYTES + 1) };
+          queueMicrotask(() => cb(resEmitter));
+        } else if (urlStr.endsWith('/too-big-stream')) {
+          resEmitter.statusCode = 200;
+          resEmitter.headers = {};
+          queueMicrotask(() => {
+            cb(resEmitter);
+            resEmitter.emit('data', Buffer.alloc(pinMod.MAX_RELEASE_JSON_BYTES + 1, 0x61));
+          });
+        } else {
+          resEmitter.statusCode = 200;
+          resEmitter.headers = {};
+          queueMicrotask(() => {
+            cb(resEmitter);
+            resEmitter.emit('data', Buffer.from(JSON.stringify(makeRelease()), 'utf8'));
+            resEmitter.emit('end');
+          });
+        }
+        return reqEmitter;
+      },
+    );
+
+    try {
+      await assert.rejects(
+        () => pinMod.fetchGithubApiJson('https://github.com/repos/Xpt0xZv/tvek/releases/latest'),
+        /Blocked GitHub API URL/,
+      );
+      await assert.rejects(
+        () => pinMod.fetchGithubApiJson('https://api.github.com:8443/releases/latest'),
+        /Blocked GitHub API URL/,
+      );
+      const apiRejections: Array<{ path: string; pattern: RegExp }> = [
+        { path: '/redirect', pattern: /Refusing HTTP 302 redirect/ },
+        { path: '/403', pattern: /GITHUB_TOKEN|GH_TOKEN/ },
+        { path: '/429', pattern: /GITHUB_TOKEN|GH_TOKEN/ },
+        { path: '/404', pattern: /HTTP 404/ },
+        { path: '/bad-json', pattern: /invalid JSON/ },
+        { path: '/too-big-cl', pattern: /exceeds ceiling/ },
+        { path: '/too-big-stream', pattern: /exceeded maximum allowed size/ },
+      ];
+      for (const tc of apiRejections) {
+        let caughtMessage = '';
+        await assert.rejects(
+          () => pinMod.fetchGithubApiJson(`https://api.github.com${tc.path}`, { token: secretToken }),
+          (err: unknown) => {
+            caughtMessage = err instanceof Error ? err.message : String(err);
+            return tc.pattern.test(caughtMessage);
+          },
+        );
+        assert.equal(caughtMessage.includes(secretToken), false, 'Token must never appear in error output');
+      }
+
+      const okPayload = await pinMod.fetchGithubApiJson(pinMod.LATEST_RELEASE_API_URL, {
+        token: secretToken,
+      });
+      assert.equal((okPayload as { tag_name: string }).tag_name, 'v0.1.6');
+      assert.ok(seenHeaders.every((h) => h.Authorization === `Bearer ${secretToken}`));
+    } finally {
+      apiMock.mock.restore();
+    }
   });
 
   it('rejects tampered tar.gz matching SHA256SUMS, drift on tar.gz, uppercase/malformed pins, and CLI --require-notices before download', async () => {
@@ -2056,23 +2390,27 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
               if (url.endsWith('/SHA256SUMS')) {
                 return Buffer.from(`${goodTarSha}  tvek-x86_64-unknown-linux-gnu.tar.gz\n`, 'utf8');
               }
-              return Buffer.from('tampered notices', 'utf8');
+              if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
+                return Buffer.from('tampered notices', 'utf8');
+              }
+              return goodTarGz;
             },
           }),
         /SHA-256 verification failed/,
       );
       assert.equal(fs.existsSync(localTamperedOut), false);
 
-      // Real repository package.json validates cleanly without --require-notices and fails with --require-notices
+      // Real repository package.json validates cleanly for both default and --require-notices
       const repoPins = mod.loadPackagePins(undefined, { requireNotices: false });
-      assert.equal(repoPins.pinnedVersion, '0.1.4');
+      assert.equal(repoPins.pinnedVersion, '0.1.7');
       assert.equal(Object.keys(repoPins.sha256Map).length, 7);
-      if (repoPins.noticesSha256 === null) {
-        assert.throws(
-          () => mod.loadPackagePins(undefined, { requireNotices: true }),
-          /tvekNoticesSha256.*null/,
-        );
-      }
+      assert.match(repoPins.noticesSha256 ?? '', /^[0-9a-f]{64}$/);
+      assert.equal(
+        repoPins.noticesSha256,
+        'ffde446a58822dc26ac639373f0d01dc35c18d8eb7b56351d7709156d59f89c8',
+      );
+      const repoPinsStrict = mod.loadPackagePins(undefined, { requireNotices: true });
+      assert.equal(repoPinsStrict.noticesSha256, repoPins.noticesSha256);
 
       // Real CLI rejects --target prototype keys, --version override, and --require-notices before network
       for (const protoTarget of ['constructor', 'toString']) {
@@ -2247,7 +2585,7 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
     const archiveBuffers = new Map<string, Buffer>();
     const sumLines: string[] = [];
     for (const info of Object.values(mod.TARGETS)) {
-      const payload = Buffer.from(`archive-${info.target}`, 'utf8');
+      const payload = buildTargetArchive(mod.computeCrc32, info);
       const digest = crypto.createHash('sha256').update(payload).digest('hex');
       archiveBuffers.set(info.archive, payload);
       sumLines.push(`${digest}  ${info.archive}`);
@@ -2333,5 +2671,441 @@ describe('fetch-binary supply-chain & archive security invariants', () => {
       () => mod.extractZipEntry(lfhMismatchZip, 'tvek-x86_64-pc-windows-msvc/tvek.exe'),
       /Local File Header|mismatch|Unsafe archive entry path/i,
     );
+  });
+
+  it('extracts and verifies archive-bundled THIRD-PARTY-NOTICES.txt across tar.gz and zip in fetch-binary and pin-tvek', async () => {
+    const mod = await loadFetchModule();
+    const pinMod = await loadPinModule();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tvek-bundled-notices-'));
+
+    try {
+      const binPayload = Buffer.from('tvek-v017-binary', 'utf8');
+      const noticesBytes = Buffer.from('Bundled Third-Party Notices v0.1.7\n', 'utf8');
+      const noticesSha = crypto.createHash('sha256').update(noticesBytes).digest('hex');
+
+      // Root and nested single-subdir extraction in both tar.gz and zip
+      for (const targetKey of ['linux-x64', 'win32-x64'] as const) {
+        const info = mod.TARGETS[targetKey]!;
+        for (const noticesEntryName of [
+          'THIRD-PARTY-NOTICES.txt',
+          `${path.posix.dirname(info.entry)}/THIRD-PARTY-NOTICES.txt`,
+        ]) {
+          const archive = buildTargetArchive(mod.computeCrc32, info, {
+            binaryData: binPayload,
+            noticesData: noticesBytes,
+            noticesEntryName,
+          });
+          const bundle = mod.extractArchiveBundle(archive, info, { includeNotices: true });
+          assert.deepEqual(bundle.binaryBytes, binPayload);
+          assert.deepEqual(bundle.noticesBytes, noticesBytes);
+          assert.deepEqual(mod.extractOptionalNotices(archive, info.format), noticesBytes);
+        }
+
+        // fetchOrStageBinary extracts bundled notices with zero standalone HTTP download
+        const archive = buildTargetArchive(mod.computeCrc32, info, {
+          binaryData: binPayload,
+          noticesData: noticesBytes,
+        });
+        const archiveSha = crypto.createHash('sha256').update(archive).digest('hex');
+        const pkgPath = writeTempPkg(tmpRoot, `pkg-${targetKey}.json`, {
+          tvekVersion: '0.1.7',
+          tvekSha256: createPinMap({ [targetKey]: archiveSha }),
+          tvekNoticesSha256: noticesSha,
+        });
+        const outDir = path.join(tmpRoot, `out-${targetKey}`, 'bundled', 'bin');
+        const requestedUrls: string[] = [];
+        const res = await mod.fetchOrStageBinary({
+          target: targetKey,
+          outDir,
+          packageJsonPath: pkgPath,
+          requireNotices: true,
+          localBin: '',
+          envVersion: '',
+          downloadFn: async (url) => {
+            requestedUrls.push(url);
+            if (url.endsWith('/SHA256SUMS')) {
+              return Buffer.from(`${archiveSha}  ${info.archive}\n`, 'utf8');
+            }
+            if (url.endsWith(`/${info.archive}`)) {
+              return archive;
+            }
+            throw new Error(`Unexpected standalone URL: ${url}`);
+          },
+        });
+        assert.deepEqual(fs.readFileSync(res.destPath), binPayload);
+        assert.deepEqual(
+          fs.readFileSync(path.join(tmpRoot, `out-${targetKey}`, 'bundled', 'THIRD-PARTY-NOTICES.txt')),
+          noticesBytes,
+        );
+        assert.equal(requestedUrls.length, 2);
+
+        // Digest mismatch on archive-bundled notices fails closed with zero staged files
+        const badPkgPath = writeTempPkg(tmpRoot, `pkg-bad-notices-${targetKey}.json`, {
+          tvekVersion: '0.1.7',
+          tvekSha256: createPinMap({ [targetKey]: archiveSha }),
+          tvekNoticesSha256: 'f'.repeat(64),
+        });
+        const badOutDir = path.join(tmpRoot, `bad-${targetKey}`, 'bundled', 'bin');
+        await assert.rejects(
+          () =>
+            mod.fetchOrStageBinary({
+              target: targetKey,
+              outDir: badOutDir,
+              packageJsonPath: badPkgPath,
+              requireNotices: true,
+              localBin: '',
+              envVersion: '',
+              downloadFn: async (url) => {
+                if (url.endsWith('/SHA256SUMS')) {
+                  return Buffer.from(`${archiveSha}  ${info.archive}\n`, 'utf8');
+                }
+                return archive;
+              },
+            }),
+          /SHA-256 verification failed/,
+        );
+        assert.equal(fs.existsSync(path.join(tmpRoot, `bad-${targetKey}`)), false);
+      }
+
+      // localBin + requireNotices=true extracts bundled notices from verified target archive
+      const linuxInfo = mod.TARGETS['linux-x64']!;
+      const linuxArchive = buildTargetArchive(mod.computeCrc32, linuxInfo, {
+        binaryData: binPayload,
+        noticesData: noticesBytes,
+      });
+      const linuxArchiveSha = crypto.createHash('sha256').update(linuxArchive).digest('hex');
+      const localBinPath = path.join(tmpRoot, 'local-v017-tvek');
+      fs.writeFileSync(localBinPath, binPayload);
+      const localPkgPath = writeTempPkg(tmpRoot, 'pkg-local-v017.json', {
+        tvekVersion: '0.1.7',
+        tvekSha256: createPinMap({ 'linux-x64': linuxArchiveSha }),
+        tvekNoticesSha256: noticesSha,
+      });
+      const localOutDir = path.join(tmpRoot, 'local-v017', 'bundled', 'bin');
+      const localUrls: string[] = [];
+      const localRes = await mod.fetchOrStageBinary({
+        target: 'linux-x64',
+        outDir: localOutDir,
+        packageJsonPath: localPkgPath,
+        requireNotices: true,
+        localBin: localBinPath,
+        envVersion: '',
+        downloadFn: async (url) => {
+          localUrls.push(url);
+          if (url.endsWith('/SHA256SUMS')) {
+            return Buffer.from(`${linuxArchiveSha}  ${linuxInfo.archive}\n`, 'utf8');
+          }
+          return linuxArchive;
+        },
+      });
+      assert.equal(localRes.source, 'local');
+      assert.equal(localUrls.some((u) => u.endsWith('/THIRD-PARTY-NOTICES.txt')), false);
+      assert.deepEqual(
+        fs.readFileSync(path.join(tmpRoot, 'local-v017', 'bundled', 'THIRD-PARTY-NOTICES.txt')),
+        noticesBytes,
+      );
+
+      // Security guards on tar.gz notices: traversal, symlink, duplicate, empty, oversized
+      const oversizedPayload = Buffer.alloc(mod.MAX_NOTICES_BYTES + 1, 0x41);
+      const badTars: Array<{ name: string; buf: Buffer; pattern: RegExp }> = [
+        {
+          name: 'tar traversal',
+          buf: buildTarGz([{ name: '../../THIRD-PARTY-NOTICES.txt', data: noticesBytes }]),
+          pattern: /Unsafe archive entry path/,
+        },
+        {
+          name: 'tar symlink',
+          buf: buildTarGz([{ name: 'tvek-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt', typeflag: '2' }]),
+          pattern: /Unsafe tar entry typeflag/,
+        },
+        {
+          name: 'tar duplicate root+subdir',
+          buf: buildTarGz([
+            { name: 'THIRD-PARTY-NOTICES.txt', data: noticesBytes },
+            { name: 'tvek-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt', data: noticesBytes },
+          ]),
+          pattern: /Duplicate notices entry/,
+        },
+        {
+          name: 'tar empty notices',
+          buf: buildTarGz([{ name: 'THIRD-PARTY-NOTICES.txt', data: Buffer.alloc(0) }]),
+          pattern: /Empty notices entry/,
+        },
+        {
+          name: 'tar oversized notices',
+          buf: buildTarGz([{ name: 'THIRD-PARTY-NOTICES.txt', data: oversizedPayload }]),
+          pattern: /exceeds maximum allowed size/,
+        },
+      ];
+      for (const tc of badTars) {
+        assert.throws(
+          () => mod.extractOptionalNotices(tc.buf, 'tar.gz'),
+          tc.pattern,
+          `Expected rejection for ${tc.name}`,
+        );
+      }
+
+      // Security guards on zip notices: traversal, symlink, duplicate, empty, oversized
+      const badZips: Array<{ name: string; buf: Buffer; pattern: RegExp }> = [
+        {
+          name: 'zip traversal',
+          buf: buildZip(mod.computeCrc32, [
+            { name: '../THIRD-PARTY-NOTICES.txt', data: noticesBytes },
+          ]),
+          pattern: /Unsafe archive entry path/,
+        },
+        {
+          name: 'zip symlink',
+          buf: buildZip(mod.computeCrc32, [
+            { name: 'THIRD-PARTY-NOTICES.txt', data: Buffer.from('/etc/passwd'), unixMode: 0o120777 },
+          ]),
+          pattern: /symbolic links are forbidden/,
+        },
+        {
+          name: 'zip duplicate root+subdir',
+          buf: buildZip(mod.computeCrc32, [
+            { name: 'THIRD-PARTY-NOTICES.txt', data: noticesBytes },
+            { name: 'tvek-x86_64-pc-windows-msvc/THIRD-PARTY-NOTICES.txt', data: noticesBytes },
+          ]),
+          pattern: /Duplicate notices entry/,
+        },
+        {
+          name: 'zip empty notices',
+          buf: buildZip(mod.computeCrc32, [
+            { name: 'THIRD-PARTY-NOTICES.txt', data: Buffer.alloc(0) },
+          ]),
+          pattern: /Empty notices entry/,
+        },
+        {
+          name: 'zip oversized notices',
+          buf: buildZip(mod.computeCrc32, [
+            { name: 'THIRD-PARTY-NOTICES.txt', data: oversizedPayload },
+          ]),
+          pattern: /exceeds maximum allowed size/,
+        },
+      ];
+      for (const tc of badZips) {
+        assert.throws(
+          () => mod.extractOptionalNotices(tc.buf, 'zip'),
+          tc.pattern,
+          `Expected rejection for ${tc.name}`,
+        );
+      }
+
+      // pin-tvek rejects partial presence (6/7), digest mismatch across targets, and SHA256SUMS drift
+      const makePinFixture = (
+        perTarget: (info: TargetMetadata) => Buffer | undefined,
+        extraSumsLine = '',
+      ) => {
+        const map = new Map<string, Buffer>();
+        const lines: string[] = [];
+        for (const info of Object.values(mod.TARGETS)) {
+          const buf =
+            perTarget(info) ??
+            buildTargetArchive(mod.computeCrc32, info, { noticesData: noticesBytes });
+          map.set(info.archive, buf);
+          lines.push(`${crypto.createHash('sha256').update(buf).digest('hex')}  ${info.archive}`);
+        }
+        const sums = Buffer.from(`${lines.join('\n')}\n${extraSumsLine}`, 'utf8');
+        return async (url: string) => {
+          if (url.endsWith('/SHA256SUMS')) return sums;
+          return map.get(url.split('/').pop() ?? '')!;
+        };
+      };
+
+      await assert.rejects(
+        () =>
+          pinMod.generatePins({
+            version: '0.1.7',
+            skipAttestation: true,
+            downloadFn: makePinFixture((info) =>
+              info.target === 'alpine-x64'
+                ? buildTargetArchive(mod.computeCrc32, info)
+                : undefined,
+            ),
+          }),
+        /Inconsistent THIRD-PARTY-NOTICES\.txt presence/,
+      );
+
+      await assert.rejects(
+        () =>
+          pinMod.generatePins({
+            version: '0.1.7',
+            skipAttestation: true,
+            downloadFn: makePinFixture((info) =>
+              info.target === 'darwin-arm64'
+                ? buildTargetArchive(mod.computeCrc32, info, {
+                    noticesData: Buffer.from('Different notices bytes!\n', 'utf8'),
+                  })
+                : undefined,
+            ),
+          }),
+        /Inconsistent THIRD-PARTY-NOTICES\.txt digests/,
+      );
+
+      await assert.rejects(
+        () =>
+          pinMod.generatePins({
+            version: '0.1.7',
+            skipAttestation: true,
+            downloadFn: makePinFixture(
+              () => undefined,
+              `${'0'.repeat(64)}  THIRD-PARTY-NOTICES.txt\n`,
+            ),
+          }),
+        /SHA256SUMS digest drift/,
+      );
+
+      // Missing notices in archive + missing standalone asset fails closed when requireNotices=true
+      const plainLinuxArchive = buildTargetArchive(mod.computeCrc32, linuxInfo, {
+        binaryData: binPayload,
+      });
+      const plainLinuxSha = crypto.createHash('sha256').update(plainLinuxArchive).digest('hex');
+      const plainPkgPath = writeTempPkg(tmpRoot, 'pkg-missing-notices.json', {
+        tvekVersion: '0.1.7',
+        tvekSha256: createPinMap({ 'linux-x64': plainLinuxSha }),
+        tvekNoticesSha256: noticesSha,
+      });
+      const missingOutDir = path.join(tmpRoot, 'missing-notices', 'bundled', 'bin');
+      await assert.rejects(
+        () =>
+          mod.fetchOrStageBinary({
+            target: 'linux-x64',
+            outDir: missingOutDir,
+            packageJsonPath: plainPkgPath,
+            requireNotices: true,
+            localBin: '',
+            envVersion: '',
+            downloadFn: async (url) => {
+              if (url.endsWith('/SHA256SUMS')) {
+                return Buffer.from(`${plainLinuxSha}  ${linuxInfo.archive}\n`, 'utf8');
+              }
+              if (url.endsWith('/THIRD-PARTY-NOTICES.txt')) {
+                throw new Error(`HTTP 404 while fetching "${url}".`);
+              }
+              return plainLinuxArchive;
+            },
+          }),
+        /HTTP 404/,
+      );
+      assert.equal(fs.existsSync(path.join(tmpRoot, 'missing-notices')), false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes CRLF to LF on THIRD-PARTY-NOTICES.txt while rejecting invalid UTF-8, NUL bytes, and real text diffs', async () => {
+    const mod = await loadFetchModule();
+    const pinMod = await loadPinModule();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tvek-crlf-notices-'));
+
+    try {
+      const lfNotices = Buffer.from('License line 1\nLicense line 2\n', 'utf8');
+      const crlfNotices = Buffer.from('License line 1\r\nLicense line 2\r\n', 'utf8');
+      const expectedSha = crypto.createHash('sha256').update(lfNotices).digest('hex');
+
+      assert.deepEqual(mod.normalizeNoticesBuffer(lfNotices), lfNotices);
+      assert.deepEqual(mod.normalizeNoticesBuffer(crlfNotices), lfNotices);
+      assert.throws(() => mod.normalizeNoticesBuffer(Buffer.alloc(0)), /empty or invalid/);
+      assert.throws(
+        () => mod.normalizeNoticesBuffer(Buffer.alloc(mod.MAX_NOTICES_BYTES + 1, 0x41)),
+        /exceeds maximum allowed size/,
+      );
+      assert.throws(
+        () => mod.normalizeNoticesBuffer(Buffer.from([0xff, 0xfe, 0xfd])),
+        /not valid UTF-8/,
+      );
+      assert.throws(
+        () => mod.normalizeNoticesBuffer(Buffer.from('hello\0world\n', 'utf8')),
+        /NUL byte/,
+      );
+
+      // pin-tvek produces a single canonical LF digest when win32 has CRLF and Unix targets have LF
+      const archiveBuffers = new Map<string, Buffer>();
+      const sumLines: string[] = [];
+      for (const info of Object.values(mod.TARGETS)) {
+        const archive = buildTargetArchive(mod.computeCrc32, info, {
+          noticesData: info.isWindows ? crlfNotices : lfNotices,
+        });
+        archiveBuffers.set(info.archive, archive);
+        sumLines.push(
+          `${crypto.createHash('sha256').update(archive).digest('hex')}  ${info.archive}`,
+        );
+      }
+      const sums = Buffer.from(`${sumLines.join('\n')}\n`, 'utf8');
+      const snippet = await pinMod.generatePins({
+        version: '0.1.7',
+        skipAttestation: true,
+        downloadFn: async (url) => {
+          if (url.endsWith('/SHA256SUMS')) return sums;
+          return archiveBuffers.get(url.split('/').pop() ?? '')!;
+        },
+      });
+      assert.equal(snippet.tvekNoticesSha256, expectedSha);
+
+      // Actual text difference after CRLF->LF normalization still fails closed in pin-tvek
+      const diffBuffers = new Map(archiveBuffers);
+      const diffLines: string[] = [];
+      for (const info of Object.values(mod.TARGETS)) {
+        if (info.target === 'win32-x64') {
+          const modified = buildTargetArchive(mod.computeCrc32, info, {
+            noticesData: Buffer.from('License line 1\r\nLicense line 2 MODIFIED\r\n', 'utf8'),
+          });
+          diffBuffers.set(info.archive, modified);
+          diffLines.push(
+            `${crypto.createHash('sha256').update(modified).digest('hex')}  ${info.archive}`,
+          );
+        } else {
+          const existing = archiveBuffers.get(info.archive)!;
+          diffLines.push(
+            `${crypto.createHash('sha256').update(existing).digest('hex')}  ${info.archive}`,
+          );
+        }
+      }
+      const diffSums = Buffer.from(`${diffLines.join('\n')}\n`, 'utf8');
+      await assert.rejects(
+        () =>
+          pinMod.generatePins({
+            version: '0.1.7',
+            skipAttestation: true,
+            downloadFn: async (url) => {
+              if (url.endsWith('/SHA256SUMS')) return diffSums;
+              return diffBuffers.get(url.split('/').pop() ?? '')!;
+            },
+          }),
+        /Inconsistent THIRD-PARTY-NOTICES\.txt digests/,
+      );
+
+      // fetchOrStageBinary verifies CRLF win32 archive against LF pin and stages LF bytes
+      const winInfo = mod.TARGETS['win32-x64']!;
+      const winArchive = archiveBuffers.get(winInfo.archive)!;
+      const winArchiveSha = crypto.createHash('sha256').update(winArchive).digest('hex');
+      const pkgPath = writeTempPkg(tmpRoot, 'pkg-crlf.json', {
+        tvekVersion: '0.1.7',
+        tvekSha256: createPinMap({ 'win32-x64': winArchiveSha }),
+        tvekNoticesSha256: expectedSha,
+      });
+      const outDir = path.join(tmpRoot, 'out-win', 'bundled', 'bin');
+      await mod.fetchOrStageBinary({
+        target: 'win32-x64',
+        outDir,
+        packageJsonPath: pkgPath,
+        requireNotices: true,
+        localBin: '',
+        envVersion: '',
+        downloadFn: async (url) => {
+          if (url.endsWith('/SHA256SUMS')) {
+            return Buffer.from(`${winArchiveSha}  ${winInfo.archive}\n`, 'utf8');
+          }
+          return winArchive;
+        },
+      });
+      assert.deepEqual(
+        fs.readFileSync(path.join(tmpRoot, 'out-win', 'bundled', 'THIRD-PARTY-NOTICES.txt')),
+        lfNotices,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

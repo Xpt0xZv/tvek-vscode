@@ -2,19 +2,24 @@
   "name": "tvek-vscode",
   "displayName": "tvek",
   "description": "Fast RFC 8259 JSON & JSONC linter, formatter, and Language Server powered by tvek.",
-  "version": "0.1.1",
-  "tvekVersion": "0.1.4",
+  "version": "0.1.2",
+  "tvekVersion": "0.1.7",
   "tvekSha256": {
-    "win32-x64": "631b601b659071fb10b66b2607462a13584df28a78ffd4fdfab42db024a4542b",
-    "win32-arm64": "d77ad5fb789a87d8c814ace52e69a31a8e866aae15adaf266c70082c484968dd",
-    "linux-x64": "8dce10c7d1782fec342ac20e85631b9f985e86a85d597e88e443e05d8fa6f924",
-    "linux-arm64": "4558a81228246ff56c32a48663a3cbf98aef921741cb4db9b1799121a866accf",
-    "darwin-x64": "e8a55593fd5bb165a33284c8ecb1be8797c14a422ef455834f7334bc2b85bdc6",
-    "darwin-arm64": "dadff03f00b6e4766404c73dc1642ce791f5180fc1d36e5eeff13b570c390d99",
-    "alpine-x64": "a2d5df9f00a1f4de85aa7e4ff256bf80cc408a520b70d8f5dedd843cccf56064"
+    "win32-x64": "231634091d1c40787250ebc099afff9d8dc7158d25e7b61af4311d088cd372e8",
+    "win32-arm64": "112fadc749a0b25662ef462eaa4ce642da629ca0f8fa63026696eecb2b1518c9",
+    "darwin-x64": "269dc09da07db594c651954c3608ade142430dbd307b29c3ec12cbd5f4267dd6",
+    "darwin-arm64": "0ca0e62e9a62efb4d497074ea8d38993393c2d0e47ae154946f4ee0571d8f3af",
+    "linux-x64": "21361b8e0e6efd73e18ee0caccf74a2e1eca2ecc04770235cd15843dd82a9629",
+    "linux-arm64": "42bc378d93a768638604e404b1f6a0490547e606802e7e046222f6ce3ad94578",
+    "alpine-x64": "1a6778fbbaa5e8b4862d94989a3fe4e2a46ff542e4dec91148269654c3b30752"
   },
-  "tvekNoticesSha256": null,
+  "tvekNoticesSha256": "ffde446a58822dc26ac639373f0d01dc35c18d8eb7b56351d7709156d59f89c8",
   "publisher": "xpt0xzv",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#2B2D42",
+    "theme": "dark"
+  },
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",

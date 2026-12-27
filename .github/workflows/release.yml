@@ -18,8 +18,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-tag:
+    name: Validate Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      ref: ${{ steps.validate.outputs.ref }}
+
+    steps:
+      - name: Validate release tag format
+        id: validate
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [ "${#TAG_NAME}" -eq 0 ] || [ "${#TAG_NAME}" -gt 64 ]; then
+            echo "::error::Release tag must be non-empty and at most 64 characters."
+            exit 1
+          fi
+          if [[ "$TAG_NAME" == *$'\n'* || "$TAG_NAME" == *$'\r'* ]]; then
+            echo "::error::Release tag must not contain newline characters."
+            exit 1
+          fi
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            safe_tag="$(printf '%s' "$TAG_NAME" | tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
+            echo "::error::Invalid SemVer release tag: ${safe_tag}"
+            exit 1
+          fi
+          {
+            printf 'tag=%s\n' "$TAG_NAME"
+            printf 'ref=refs/tags/%s\n' "$TAG_NAME"
+          } >> "$GITHUB_OUTPUT"
+
   package:
     name: Package VSIX (${{ matrix.target }})
+    needs:
+      - validate-tag
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -46,7 +82,7 @@ jobs:
       - name: Validate release tag and package.json version alignment
         shell: bash
         env:
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ needs.validate-tag.outputs.tag }}
         run: |
           if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Invalid SemVer release tag: ${TAG_NAME}"
@@ -102,6 +138,7 @@ jobs:
     name: GitHub Release & SHA256SUMS
     needs:
       - package
+      - validate-tag
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
@@ -161,7 +198,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ needs.validate-tag.outputs.tag }}
         run: |
           if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Invalid release tag format: ${TAG_NAME}"
@@ -274,7 +311,8 @@ jobs:
     name: Publish to Marketplaces
     needs:
       - release
-    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+      - validate-tag
+    if: ${{ !contains(needs.validate-tag.outputs.tag, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: marketplace
@@ -327,6 +365,44 @@ jobs:
             exit 1
           fi
           sha256sum --check --strict SHA256SUMS
+
+      - name: Preflight publish credentials
+        shell: bash
+        env:
+          VSCE_ENABLE_OIDC: ${{ vars.VSCE_ENABLE_OIDC }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          # Temporarily disabled while OVSX_PAT is not configured:
+          # OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          missing=0
+          if [[ "${VSCE_ENABLE_OIDC,,}" == "true" ]]; then
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::GitHub OIDC token request environment variables are unavailable (ensure id-token: write permission is granted)."
+              missing=1
+            fi
+            vsce_help="$(npx --no-install vsce publish --help 2>&1 || true)"
+            if ! printf '%s' "$vsce_help" | grep -q -- '--oidc'; then
+              if [ -z "${AZURE_CLIENT_ID:-}" ] || [ -z "${AZURE_TENANT_ID:-}" ]; then
+                echo "::error::AZURE_CLIENT_ID and AZURE_TENANT_ID repository/environment variables are required for --azure-credential OIDC publishing."
+                missing=1
+              fi
+            fi
+          else
+            if [ -z "${VSCE_PAT:-}" ]; then
+              echo "::error::VSCE_PAT secret is not set (and VSCE_ENABLE_OIDC != true)."
+              missing=1
+            fi
+          fi
+          # Temporarily disabled while OVSX_PAT is not configured:
+          # if [ -z "${OVSX_PAT:-}" ]; then
+          #   echo "::error::OVSX_PAT secret is not set."
+          #   missing=1
+          # fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Publish to VS Code Marketplace (OIDC)
         if: ${{ vars.VSCE_ENABLE_OIDC == 'true' }}
@@ -392,8 +468,8 @@ jobs:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
           if [ -z "${VSCE_PAT:-}" ]; then
-            echo "::notice::VSCE_PAT secret is not set (and VSCE_ENABLE_OIDC != true); skipping VS Code Marketplace publish."
-            exit 0
+            echo "::error::VSCE_PAT secret is not set (and VSCE_ENABLE_OIDC != true); refusing to skip VS Code Marketplace publish."
+            exit 1
           fi
           shopt -s nullglob
           vsix_files=( release-assets/*.vsix )
@@ -404,20 +480,21 @@ jobs:
           # vsce reads VSCE_PAT directly from process.env.VSCE_PAT without exposing the token on argv.
           npx --no-install vsce publish --skip-duplicate --packagePath "${vsix_files[@]}"
 
-      - name: Publish to Open VSX Registry
-        shell: bash
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          if [ -z "${OVSX_PAT:-}" ]; then
-            echo "::notice::OVSX_PAT secret is not set; skipping Open VSX publish."
-            exit 0
-          fi
-          shopt -s nullglob
-          vsix_files=( release-assets/*.vsix )
-          if [ "${#vsix_files[@]}" -ne 7 ]; then
-            echo "::error::Expected exactly 7 .vsix files in release-assets/, found ${#vsix_files[@]}"
-            exit 1
-          fi
-          # ovsx reads OVSX_PAT directly from process.env.OVSX_PAT without exposing the token on argv.
-          npx --no-install ovsx publish --skip-duplicate --packagePath "${vsix_files[@]}"
+      # Temporarily disabled while OVSX_PAT is not configured:
+      # - name: Publish to Open VSX Registry
+      #   shell: bash
+      #   env:
+      #     OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      #   run: |
+      #     if [ -z "${OVSX_PAT:-}" ]; then
+      #       echo "::error::OVSX_PAT secret is not set; refusing to skip Open VSX publish."
+      #       exit 1
+      #     fi
+      #     shopt -s nullglob
+      #     vsix_files=( release-assets/*.vsix )
+      #     if [ "${#vsix_files[@]}" -ne 7 ]; then
+      #       echo "::error::Expected exactly 7 .vsix files in release-assets/, found ${#vsix_files[@]}"
+      #       exit 1
+      #     fi
+      #     # ovsx reads OVSX_PAT directly from process.env.OVSX_PAT without exposing the token on argv.
+      #     npx --no-install ovsx publish --skip-duplicate --packagePath "${vsix_files[@]}"

@@ -29,6 +29,7 @@ const ALLOWED_DIR_PREFIXES = new Set([
   'extension/dist',
   'extension/bundled',
   'extension/bundled/bin',
+  'extension/images',
 ]);
 
 function assertNoForbiddenPathPattern(normalizedName) {
@@ -57,6 +58,7 @@ function isAllowedFileEntry(normalizedName, expectedBinaryEntry) {
     normalizedName === '[Content_Types].xml' ||
     normalizedName === 'extension.vsixmanifest' ||
     normalizedName === 'extension/package.json' ||
+    normalizedName === 'extension/images/icon.png' ||
     normalizedName === NOTICES_VSIX_ENTRY ||
     normalizedName === expectedBinaryEntry
   ) {
