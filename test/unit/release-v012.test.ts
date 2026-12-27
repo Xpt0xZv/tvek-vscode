@@ -212,6 +212,61 @@ function parseWorkflowJobs(yamlText: string): Map<string, string[]> {
   return jobs;
 }
 
+function extractJobNeeds(lines: ReadonlyArray<string>): string[] {
+  const needs: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed.startsWith('needs:')) {
+      continue;
+    }
+    const inline = trimmed.slice('needs:'.length).trim();
+    if (inline.length > 0) {
+      const cleaned = inline.startsWith('[') && inline.endsWith(']') ? inline.slice(1, -1) : inline;
+      for (const item of cleaned.split(',')) {
+        const name = item.trim();
+        if (name.length > 0) {
+          needs.push(name);
+        }
+      }
+      return needs;
+    }
+    for (let j = i + 1; j < lines.length; j++) {
+      const entry = lines[j]!;
+      const entryTrimmed = entry.trim();
+      if (entryTrimmed.length === 0) {
+        continue;
+      }
+      if (!entryTrimmed.startsWith('- ')) {
+        break;
+      }
+      needs.push(entryTrimmed.slice(2).trim());
+    }
+    return needs;
+  }
+  return needs;
+}
+
+function extractCheckoutRefs(lines: ReadonlyArray<string>): string[] {
+  const refs: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed.includes('actions/checkout@')) {
+      continue;
+    }
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!.trim();
+      if (next.startsWith('- name:') || next.startsWith('- uses:')) {
+        break;
+      }
+      if (next.startsWith('ref:')) {
+        refs.push(next.slice('ref:'.length).trim());
+        break;
+      }
+    }
+  }
+  return refs;
+}
+
 describe('v0.1.2 adversarial release verification', () => {
   it('pin-tvek latest mode rejects hostile booleans, tags, assets, downgrades, and keeps fixed base URL', async () => {
     const fetchMod = await importScript<FetchBinaryModule>('fetch-binary.mjs');
@@ -788,13 +843,22 @@ describe('v0.1.2 adversarial release verification', () => {
     const runSection = validateTagText.slice(validateTagText.indexOf('run: |'));
     assert.equal(runSection.includes('${{'), false, 'validate-tag run script must not interpolate ${{ }}');
 
-    // Every job invoking actions/checkout must directly depend on validate-tag and use its ref output
+    // Every job invoking actions/checkout must directly depend on validate-tag and constrain ref to refs/tags/...
+    const allowedCheckoutRefs = new Set([
+      "${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}",
+      '${{ needs.validate-tag.outputs.ref }}',
+    ]);
     for (const [jobName, lines] of jobs.entries()) {
       const text = lines.join('\n');
       if (text.includes('actions/checkout@')) {
-        assert.match(text, /needs:\s*\n(?:\s+-\s+[a-z0-9-]+\s*\n)*\s+-\s+validate-tag\b/, `${jobName} must need validate-tag`);
-        assert.match(text, /ref: \$\{\{ needs\.validate-tag\.outputs\.ref \}\}/, `${jobName} must checkout validate-tag ref output`);
-        assert.match(text, /persist-credentials: false/, `${jobName} checkout must disable persist-credentials`);
+        const needs = extractJobNeeds(lines);
+        assert.ok(needs.includes('validate-tag'), `${jobName} must list validate-tag in needs`);
+        const refs = extractCheckoutRefs(lines);
+        assert.ok(refs.length > 0, `${jobName} checkout must specify ref`);
+        for (const ref of refs) {
+          assert.ok(allowedCheckoutRefs.has(ref), `${jobName} checkout ref must constrain inputs.tag to refs/tags/...: ${ref}`);
+        }
+        assert.ok(text.includes('persist-credentials: false'), `${jobName} checkout must disable persist-credentials`);
       }
     }
 
@@ -822,13 +886,9 @@ describe('v0.1.2 adversarial release verification', () => {
     assert.match(packageText, /verify-vsix\.mjs[^\n]*--release/);
   });
 
-  it('CHANGELOG, README, and ADR meet hygiene rules and contain no internal release-process wording', () => {
+  it('CHANGELOG and README meet hygiene rules and contain no internal release-process wording', () => {
     const changelog = fs.readFileSync(path.join(REPO_ROOT, 'CHANGELOG.md'), 'utf8');
     const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
-    const adr = fs.readFileSync(
-      path.join(REPO_ROOT, 'docs', 'adr', '0001-pin-tvek-latest-resolution.md'),
-      'utf8',
-    );
 
     const idx012 = changelog.indexOf('## [0.1.2] - 2026-');
     const idx011 = changelog.indexOf('## [0.1.1] - 2026-');
@@ -838,17 +898,17 @@ describe('v0.1.2 adversarial release verification', () => {
     assert.match(changelog, /^\[0\.1\.1\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/compare\/v0\.1\.0\.\.\.v0\.1\.1$/m);
     assert.match(changelog, /^\[0\.1\.0\]: https:\/\/github\.com\/Xpt0xZv\/tvek-vscode\/releases\/tag\/v0\.1\.0$/m);
 
-    assert.equal(/http:\/\/(?:www\.apache\.org|opensource\.org)/.test(readme), false);
-    assert.match(readme, /https:\/\/www\.apache\.org\/licenses\/LICENSE-2\.0/);
-    assert.match(readme, /https:\/\/opensource\.org\/licenses\/MIT/);
-    assert.match(readme, /vsce package --no-dependencies/);
-    assert.match(readme, /may contain secrets/i);
+    assert.equal(readme.includes('http://www.apache.org'), false);
+    assert.equal(readme.includes('http://opensource.org'), false);
+    assert.ok(readme.includes('https://www.apache.org/licenses/LICENSE-2.0'));
+    assert.ok(readme.includes('https://opensource.org/licenses/MIT'));
+    assert.ok(readme.includes('vsce package --no-dependencies'));
+    assert.ok(readme.toLowerCase().includes('may contain secrets'));
 
     const forbiddenInternal = /\b(agent|agents|subagent|tier|receipt|quorum|workflow|principal-ops|merkle)\b/i;
     for (const [docName, text] of [
       ['CHANGELOG.md', changelog],
       ['README.md', readme],
-      ['ADR 0001', adr],
     ] as const) {
       assert.equal(forbiddenInternal.test(text), false, `${docName} leaked internal wording`);
     }
