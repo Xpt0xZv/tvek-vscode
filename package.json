@@ -1,8 +1,8 @@
 {
   "name": "tvek",
-  "displayName": "tvek",
+  "displayName": "tvek (JSON)",
   "description": "Fast RFC 8259 JSON & JSONC linter, formatter, and Language Server powered by tvek.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "tvekVersion": "0.1.7",
   "tvekSha256": {
     "win32-x64": "231634091d1c40787250ebc099afff9d8dc7158d25e7b61af4311d088cd372e8",
